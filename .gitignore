@@ -1,0 +1,24 @@
+# Scan output
+.security-reports/
+
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Generated local config (only the example copy ships).
+# known-safe.yaml is not ignored: suppressions must go through code review.
+security-config.yaml
+
+# Local overrides
+*.local.*
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor junk
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,113 @@
+# security-config.example.yaml
+#
+# Reference copy of the config the security agents read.
+# Generate your own with: bash scripts/setup.sh
+# The generated file is security-config.yaml at your project root.
+# It is git-ignored. Do not put secrets in it.
+
+# ---------------------------------------------------------------------------
+# project: what is being protected and where active tests may run.
+# ---------------------------------------------------------------------------
+project:
+  # Display name used in report headers.
+  name: "example-app"
+
+  # Tech stacks found in the repo. Agents pick scanners and rule packs from
+  # this list (for example dependency audit for js_ts, gosec for go).
+  # Allowed ids: js_ts, python, go, dotnet, ruby, docker, terraform.
+  detected_stacks:
+    - "js_ts"
+    - "docker"
+
+  # Production hostnames. These are NEVER targets of active DAST, fuzzing,
+  # brute force, or any other active scanning. A subdomain match also
+  # counts: listing example.com also blocks api.example.com.
+  # Agents only read these hosts passively (for example public headers).
+  production_domains:
+    - "example.com"
+    - "app.example.com"
+
+  # The only URL active tests may hit. Must not be, or sit under, a
+  # production domain. Empty ("") means no active testing at all.
+  staging_url: "https://staging.example-test.net"
+
+# ---------------------------------------------------------------------------
+# web_security: how the web app authenticates and what it must send.
+# ---------------------------------------------------------------------------
+web_security:
+  # Auth model. One of: none, session_cookie, jwt, oauth_oidc, api_key, mixed.
+  # Selects auth checks (cookie flags, JWT alg and expiry, OIDC redirect and
+  # state handling, API key scope and rotation).
+  auth_type: "session_cookie"
+
+  # Paths that accept credentials. Agents check rate limiting, lockout,
+  # brute-force resistance, and user enumeration on these. Active checks run
+  # only against staging_url.
+  login_endpoints:
+    - "/login"
+    - "/api/auth/token"
+
+  # Unauthenticated forms. Agents check CSRF, input validation, spam and
+  # abuse controls, and reflected XSS on these.
+  public_forms:
+    - "/signup"
+    - "/contact"
+
+  # When true, every state-changing request must carry a CSRF defense
+  # (token or SameSite cookie plus origin check). Missing defense is a finding.
+  requires_csrf: true
+
+  # Response headers every HTML response must send. A missing or weak
+  # header is a finding.
+  expected_security_headers:
+    - "Content-Security-Policy"
+    - "Strict-Transport-Security"
+    - "X-Content-Type-Options"
+    # X-Frame-Options, or a CSP frame-ancestors directive that does the
+    # same job. Either one satisfies this entry.
+    - "X-Frame-Options"
+    - "Referrer-Policy"
+    - "Permissions-Policy"
+
+# ---------------------------------------------------------------------------
+# modules: optional check groups for AI and API SaaS apps.
+# true turns the group on. false skips it.
+# ---------------------------------------------------------------------------
+modules:
+  # Tenant isolation: cross-tenant access (IDOR), tenant id on every query,
+  # per-tenant data and cache separation.
+  multi_tenant_saas: false
+
+  # Issued API keys: hashed at rest, scoped, revocable, rotated, never
+  # logged, rate limited per key.
+  api_keys: true
+
+  # LLM features: prompt injection, insecure output handling, tool and
+  # function-call guardrails, system prompt leakage, cost abuse limits.
+  ai_llm: true
+
+  # Realtime voice: ephemeral session tokens, audio retention limits,
+  # transcript handling, websocket auth.
+  realtime_voice: false
+
+  # Embeddable widget: frame-ancestors and origin allowlists, postMessage
+  # origin checks, publishable key scope, third-party cookie use.
+  embeddable_widget: false
+
+  # Server fetches user-supplied URLs: SSRF checks (internal IP and metadata
+  # endpoint blocking, redirect handling, DNS rebinding).
+  server_side_url_fetcher: false
+
+# ---------------------------------------------------------------------------
+# privacy_invariants: data that must never leave the app in logs or
+# analytics. Agents flag any code path that writes these to logs, analytics
+# events, error trackers, or reports, and never print them in their own output.
+# ---------------------------------------------------------------------------
+privacy_invariants:
+  forbidden_in_logs_and_analytics:
+    - "passwords"
+    - "api_keys"
+    - "session_tokens"
+    - "audio"
+    - "transcripts"
+    - "pii"
