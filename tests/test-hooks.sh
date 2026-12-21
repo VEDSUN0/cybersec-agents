@@ -411,6 +411,21 @@ push_case() {
   fi
 }
 
+# A commit made on a detached HEAD is on no branch, so the push check must
+# include HEAD or it would never see the commit.
+push_detached_denied() {
+  make_fixture
+  git init -q --bare "$T/origin.git"
+  git -C "$T/proj" remote add origin "$T/origin.git"
+  git -C "$T/proj" push -q -u origin HEAD 2> /dev/null
+  git -C "$T/proj" checkout -q --detach
+  stage "$T/proj" .env "TOKEN=x"
+  git -C "$T/proj" commit -q -m second
+  payload "git push origin HEAD:refs/heads/feature"
+  run_hook
+  expect_deny ".env"
+}
+
 gitleaks_leak_denied() {
   make_fixture
   local leak
@@ -468,16 +483,25 @@ if command -v cygpath > /dev/null 2>&1; then
 fi
 run_test "push: an unpushed commit that adds .env is denied" push_case deny
 run_test "push: a clean unpushed commit is allowed and gitleaks runs with --redact" push_case allow
+run_test "push: a commit on a detached HEAD that adds .env is denied" push_detached_denied
+run_test "commit: git add -f and git commit in one command is denied" hook_case example deny \
+  "git add -f .env && git commit -m x" "git add --force"
 run_test "commit: a gitleaks leak is denied without echoing the secret" gitleaks_leak_denied
 run_test "commit: gitleaks exiting 1 is denied" gitleaks_error_denied
 
 run_test "scan allow: nuclei on the staging URL" hook_case example allow "nuclei -u https://staging.example-test.net"
-run_test "scan allow: nuclei on staging.example.com (example.com is not a wildcard)" \
-  hook_case example allow "nuclei -u https://staging.example.com"
+run_test "scan allow: nuclei on HTTPS://STAGING.EXAMPLE-TEST.NET." \
+  hook_case example allow "nuclei -u HTTPS://STAGING.EXAMPLE-TEST.NET."
 run_test "scan allow: nuclei -version" hook_case example allow "nuclei -version"
 run_test "scan allow: nuclei on staging with -o out.json" \
   hook_case example allow "nuclei -u https://staging.example-test.net -o out.json"
 
+run_test "scan deny: nuclei on staging.example.com, which is not the staging_url host" \
+  hook_case example deny "nuclei -u https://staging.example.com" "not the staging_url host"
+run_test "scan deny: nuclei on a third-party host" hook_case example deny \
+  "nuclei -u https://shop.other-company.org" "shop.other-company.org" "not the staging_url host"
+run_test "scan deny: a nuclei image pinned by digest" hook_case example deny \
+  "docker run --rm projectdiscovery/nuclei@sha256:$(printf 'a%.0s' {1..64}) -u https://example.com" "example.com"
 run_test "scan deny: nuclei on example.com" hook_case example deny \
   "nuclei -u https://example.com" "example.com"
 run_test "scan deny: nuclei on www.example.com" hook_case example deny \

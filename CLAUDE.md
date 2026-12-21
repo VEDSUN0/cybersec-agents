@@ -51,7 +51,7 @@ These rules apply to every agent and person who edits this repo. A change that b
 
 - Never print, log, or write a secret to a report, a commit, or a terminal.
 - Never write the data types listed in `privacy_invariants` into reports. Redact them and report the location instead.
-- Reports must never contain secret values. Run scanners in redacting mode (`gitleaks --redact`, `nuclei -omit-raw`), and strip fields that copy matched source or HTTP traffic before a report is saved to `.security-reports/`: semgrep `extra.lines`, `extra.metavars`, `extra.dataflow_trace`, `extra.fix`; nuclei `request`, `response`, `curl-command`, `extracted-results`; ZAP `evidence`, `otherinfo`.
+- Reports must never contain secret values. Run scanners in redacting mode (`gitleaks --redact`, `nuclei -omit-raw`), and strip fields that copy matched source or HTTP traffic before a report is saved to `.security-reports/`: semgrep `extra.lines`, `extra.metavars`, `extra.dataflow_trace`, `extra.fix`; nuclei `request`, `response`, `curl-command`, `extracted-results`; trivy `Code`, `Match`, `CauseMetadata.Code`; ZAP `evidence`, `otherinfo`.
 - Keep `.env` files, `security-config.yaml`, and `.security-reports/` out of git.
 
 ## Installing scanners
@@ -63,6 +63,8 @@ These rules apply to every agent and person who edits this repo. A change that b
 - A SHA-256 mismatch stops the run at once (exit 1). Nothing is installed for that tool and no later tool is tried. Do not retry with another source.
 - The release binary is the one archive member named in the pins row, written to `~/.local/bin` through a temp file. Nothing else in the archive is extracted.
 - winget installs use the version pinned in `scripts/lib/scanner-pins.txt`. brew, scoop, pipx, go, and npm install their current version.
+- `--pinned` allows only the release and winget methods. CI uses it, and installs semgrep with a pinned `pipx install semgrep==<version>`.
+- The ZAP image is pinned by digest in `ZAP_IMAGE` in `scripts/run-scans.sh`. Bump it in a reviewed PR.
 - To bump a pinned version: copy each asset's hash from that release's official `*_checksums.txt`, list the archive (`tar -tzf` or `unzip -l`) to confirm the member name, change every row of that tool, and get the change reviewed in a PR.
 - Platforms:
   - macOS uses brew. There are no macOS release pins.
@@ -91,6 +93,8 @@ These rules apply to every agent and person who edits this repo. A change that b
 - `scripts/lib/summarize.py`: parses scanner reports, redacts them, maps severities, and writes `summary.json`. Standard library only.
 - `scripts/lib/scanner-pins.txt`: pinned version, asset, SHA-256, and binary name of each release download, per tool, OS, and CPU.
 - `scripts/lib/release.py`: checks a downloaded asset against its pinned SHA-256 (exit 3 on a mismatch), then writes the one named binary out of the `.tar.gz` or `.zip` atomically. Standard library only.
+- `.github/workflows/security-ci.yml`: CI. The `scan` job runs `run-scans.sh --mode full` on every pull request and push to `main`. The `staging-dast` job runs `--mode staging` weekly and on demand, only when the `STAGING_URL` repository variable is set, and only after the staging guard accepts it against `PRODUCTION_DOMAINS`. Actions are pinned to commit SHAs, and permissions are `contents: read`.
+- `README.md`: the adoption guide.
 - `.claude/settings.json`: registers `.claude/hooks/pre-bash-guard.sh` as a `PreToolUse` hook on every Bash call.
 - `.claude/hooks/pre-bash-guard.sh`: denies a `git commit` or `git push` that would add a blocked file name (`.env`, `.env.*` but not `.env.example`, `*.pem`, `*.key`) or a secret pattern, and, when gitleaks is installed, one it reports. Also denies an active scanner aimed at a host `production_domains` blocks, using `prod_match` from `common.sh`. It fails closed: unparseable input, missing config, or a target it cannot read is a deny, and any internal error exits 2.
 - `.claude/agents/`: the Claude Code subagents. `security-lead` runs the scans and fans out to `appsec-scanner`, `auth-logic-auditor`, `widget-ai-auditor`, and `dast-staging`. No agent may write or edit files.

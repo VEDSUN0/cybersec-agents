@@ -18,6 +18,7 @@ PY=""
 tmp=""
 scanner=""
 guard_loaded=0
+staging_host=""
 prod=()
 records=()
 
@@ -96,10 +97,11 @@ class Ctx:
     def __init__(self):
         self.records = []
         self.added = set()
+        self.forced = False
 
 
 def base(word):
-    name = re.split(r"[\\/]", word)[-1].lower().split(":", 1)[0]
+    name = re.split(r"[\\/]", word)[-1].lower().split(":", 1)[0].split("@", 1)[0]
     stem, dot, ext = name.rpartition(".")
     return stem if dot and ext in STRIP_EXTS else name
 
@@ -399,12 +401,17 @@ def git(argv, cwd, ctx):
             break
     sub = argv[i] if i < len(argv) else ""
     if sub in ("add", "stage"):
+        if any(a == "--force" or re.match(r"^-[A-Za-z]*f", a) for a in argv[i + 1:]):
+            ctx.forced = True
         if d is not None:
             ctx.added.add(d)
     elif sub in ("commit", "push"):
         if d is None:
             raise Deny("cannot tell which directory git %s runs in, so it cannot be "
                        "checked for secrets" % sub)
+        if sub == "commit" and ctx.forced:
+            raise Deny("git add --force and git commit in one command cannot be checked; "
+                       "run git add first")
         if sub == "commit" and d in ctx.added:
             ctx.records.append(("untracked", d))
         ctx.records.append((sub, d))
@@ -447,7 +454,7 @@ def scan(name, args, pre, stdin, ctx):
     if stdin:
         raise Deny("%s may read its targets from stdin, so they cannot be checked" % name)
     file_flags = TARGET_FILE_FLAGS | SCANNER_FILE_FLAGS.get(name, frozenset())
-    hosts = []
+    hosts, urls = [], []
     for tok in pre:
         hosts += [h for h in (piece_host(p, name, False) for p in values(tok)) if h]
     for tok in args:
@@ -459,8 +466,10 @@ def scan(name, args, pre, stdin, ctx):
             raise Deny("%s reads targets from a file (%s), so they cannot be checked"
                        % (name, flag))
         hosts += [h for h in (piece_host(p, name, True) for p in values(tok)) if h]
+        urls += [h for h in (piece_host(p, name, True) for p in values(tok) if "://" in p) if h]
     ctx.records.append(("scan", name))
     ctx.records.extend(("host", h) for h in dict.fromkeys(hosts))
+    ctx.records.extend(("urlhost", h) for h in dict.fromkeys(urls))
 
 
 def check(raw):
@@ -688,9 +697,9 @@ check_git() {
       ;;
     push)
       git_to "$tmp/names" "$dir" "$label" log --name-only -z --format= --diff-filter=ACMR \
-        --branches --tags --not --remotes
+        HEAD --branches --tags --not --remotes
       git_to "$tmp/diff" "$dir" "$label" log -p --format= --no-color --no-ext-diff -U0 \
-        --branches --tags --not --remotes
+        HEAD --branches --tags --not --remotes
       ;;
     untracked)
       git_to "$tmp/names" "$dir" "$label" ls-files --others --exclude-standard -z
@@ -718,7 +727,7 @@ run_gitleaks() {
   if [[ "$kind" == "commit" ]]; then
     args+=(--staged)
   else
-    args+=("--log-opts=--branches --tags --not --remotes")
+    args+=("--log-opts=HEAD --branches --tags --not --remotes")
   fi
   gitleaks "${args[@]}" "$dir" > /dev/null 2>&1 \
     || deny "gitleaks failed while checking $label, so it is blocked"
@@ -741,6 +750,7 @@ read_guard_config() {
   done
   config_scalar "$1" project staging_url
   staging_guard "$cfg_value" ${entries[@]+"${entries[@]}"} || die "staging guard: $lib_reason" 2
+  printf '%s\n' "$parsed_host"
   if (( ${#entries[@]} > 0 )); then printf '%s\n' "${entries[@]}"; fi
 }
 
@@ -763,8 +773,13 @@ load_guard() {
     deny "active scanner $scanner blocked: ${out#error: }"
   fi
   prod=()
+  staging_host=""
   while IFS= read -r line; do
-    if [[ -n "$line" ]]; then prod+=("$line"); fi
+    if [[ -z "$staging_host" ]]; then
+      staging_host="$line"
+    elif [[ -n "$line" ]]; then
+      prod+=("$line")
+    fi
   done <<< "$out"
   guard_loaded=1
 }
@@ -774,6 +789,14 @@ check_host() {
   if prod_match "$1" ${prod[@]+"${prod[@]}"}; then
     deny "active scanner $scanner targets a production host: $lib_reason"
   fi
+}
+
+# check_url_host HOST: a scanner URL must point at the staging_url host.
+check_url_host() {
+  local host
+  host="$(normalize_host "$1")"
+  [[ "$host" == "$staging_host" ]] \
+    || deny "active scanner $scanner targets $host, which is not the staging_url host $staging_host"
 }
 
 payload=""
@@ -795,6 +818,7 @@ while (( i < last )); do
     commit|push|untracked) check_git "$kind" "$value" ;;
     scan) scanner="$value"; load_guard ;;
     host) check_host "$value" ;;
+    urlhost) check_url_host "$value" ;;
     *) deny "unknown parser record: $kind" ;;
   esac
 done

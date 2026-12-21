@@ -6,6 +6,8 @@
 # official GitHub release asset pinned in lib/scanner-pins.txt, checks it
 # against the SHA-256 pinned there, and copies one binary into ~/.local/bin.
 # A mismatch stops the run with nothing installed. No remote script is run.
+# --pinned allows only the methods that install a pinned version, release and
+# winget, as CI needs; a tool with neither is left for the caller to install.
 set -euo pipefail
 export LC_ALL=C
 
@@ -18,6 +20,8 @@ readonly PINS_FILE="$lib_dir/scanner-pins.txt"
 readonly BIN_DIR="$HOME/.local/bin"
 readonly CURL_OPTS=(-fsSL --proto '=https' --proto-redir '=https' --tlsv1.2)
 readonly NOT_NATIVE_NOTE="not native on Windows: run it in WSL or in GitHub Actions CI"
+# The methods that install the version pinned in scanner-pins.txt.
+readonly PINNED_METHODS=" release winget "
 
 # id|need|needed for. The binary name is the id.
 readonly TOOLS=(
@@ -70,6 +74,7 @@ readonly PIN_SHA256_RE='^[0-9a-f]{64}$'
 
 check_only=0
 assume_yes=0
+pinned_only=0
 target="$PWD"
 release_os=""
 work=""
@@ -88,10 +93,13 @@ trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install-scanners.sh [--check] [--yes] [--target DIR]
+Usage: scripts/install-scanners.sh [--check] [--yes] [--pinned] [--target DIR]
 
   --check       Print the status table and change nothing.
   --yes         Install without asking before each install command or download.
+  --pinned      Install only pinned versions: the release and winget methods.
+                A tool with neither (semgrep, promptfoo, garak) is not
+                installed, and still counts as missing if it is required.
   --target DIR  Project whose security-config.yaml decides the optional
                 ai_llm tools (default: current directory).
   -h, --help    Show this help.
@@ -111,6 +119,7 @@ parse_args() {
     case "$1" in
       --check) check_only=1 ;;
       --yes) assume_yes=1 ;;
+      --pinned) pinned_only=1 ;;
       --target)
         if (( $# < 2 )); then usage >&2; exit 2; fi
         target="$2"
@@ -278,6 +287,7 @@ print_table() {
 
 # method_available TOOL METHOD
 method_available() {
+  if (( pinned_only == 1 )) && [[ "$PINNED_METHODS" != *" $2 "* ]]; then return 1; fi
   case "$2" in
     brew) [[ "$platform" != "windows-gitbash" ]] && have brew ;;
     winget) [[ "$platform" == "windows-gitbash" ]] && have winget && tool_version "$1" ;;
@@ -396,8 +406,10 @@ install_tool() {
     esac
     return 0
   done
-  printf '%s: no supported install method found on %s; see %s\n' \
-    "$id" "$platform" "$(table_get "$id" "${DOCS[@]}")" >&2
+  local kind=supported
+  if (( pinned_only == 1 )); then kind=pinned; fi
+  printf '%s: no %s install method found on %s; see %s\n' \
+    "$id" "$kind" "$platform" "$(table_get "$id" "${DOCS[@]}")" >&2
 }
 
 main() {

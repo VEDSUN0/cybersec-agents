@@ -281,7 +281,7 @@ staging_allowed_runs_nuclei() {
   stub nuclei
   run bash "$RUN_SCANS" --mode staging --target "$T/proj"
   expect_rc 0
-  grep -qxE '^nuclei -u https://staging\.example\.com -jsonl -o [^ ]+/nuclei\.jsonl -silent -etags dos,fuzz -es info -rate-limit 50 -disable-update-check -omit-raw -omit-template$' "$T/calls.log" \
+  grep -qxE '^nuclei -u https://staging\.example\.com -jsonl -o [^ ]+/nuclei\.jsonl -silent -etags dos,fuzz -es info -rate-limit 50 -disable-update-check -omit-raw -omit-template -disable-redirects$' "$T/calls.log" \
     || fail "nuclei call: $(< "$T/calls.log")"
   expect_json "$(report_dir)/summary.json" scanners.nuclei.status passed
   expect_json "$(report_dir)/summary.json" scanners.zap.status skipped
@@ -354,6 +354,44 @@ staging_rate_limit_reaches_nuclei() {
   grep -qE -- ' -rate-limit 7 ' "$T/calls.log" || fail "nuclei call: $(< "$T/calls.log")"
 }
 
+# ZAP runs from a digest-pinned image and writes into its own mounted dir.
+# The docker stub records the modes of that dir and of the raw dir that holds
+# it, then writes the report there, as the container would. No raw output may
+# sit under .security-reports, where a killed run would leave it.
+staging_zap_pinned_image_and_mount() {
+  mkdir -- "$T/proj"
+  write_config "$T/proj/security-config.yaml" "https://staging.example.com" '["example.com"]'
+  cat > "$T/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'docker' >> "$STUB_LOG"
+printf ' %s' "$@" >> "$STUB_LOG"
+printf '\n' >> "$STUB_LOG"
+[[ "${1:-}" == "run" ]] || exit 0
+host=""
+while (( $# > 0 )); do
+  if [[ "$1" == "-v" ]]; then host="${2%:/zap/wrk:rw}"; shift; fi
+  shift
+done
+stat -c %a -- "$host/.." "$host" > "$STUB_DIR/zap.modes"
+printf '%s\n' '{"site": []}' > "$host/zap.json"
+EOF
+  chmod +x -- "$T/bin/docker"
+  run bash "$RUN_SCANS" --mode staging --target "$T/proj"
+  expect_rc 0
+  grep -qxE '^docker run --rm -v [^ ]+[/\\]raw[/\\]zap:/zap/wrk:rw ghcr\.io/zaproxy/zaproxy@sha256:[0-9a-f]{64} zap-baseline\.py -t https://staging\.example\.com -J zap\.json -I$' "$T/calls.log" \
+    || fail "docker call: $(< "$T/calls.log")"
+  ! grep -qF -- .security-reports "$T/calls.log" || fail "raw output under the report tree: $(< "$T/calls.log")"
+  expect_json "$(report_dir)/summary.json" scanners.zap.status passed
+  [[ -f "$(report_dir)/zap.json" ]] || fail "zap.json not saved"
+  # Git Bash fakes file modes, so check them only where the filesystem keeps them.
+  mkdir -- "$T/probe"
+  chmod 0777 -- "$T/probe"
+  if [[ "$(stat -c %a -- "$T/probe")" == 777 ]]; then
+    [[ "$(tr '\n' ' ' < "$T/bin/zap.modes")" == "700 777 " ]] || fail "raw and zap modes: $(< "$T/bin/zap.modes")"
+  fi
+}
+
 # nuclei copies the HTTP exchange into its report; an exposed .env would put
 # its secrets there. Seen with real nuclei 3.11.1 on an exposed .env file.
 staging_nuclei_report_redacted() {
@@ -378,6 +416,18 @@ zap_report_redacted() {
   [[ "$(< "$T/out")" == "0 1 0 0" ]] || fail "counts: $(< "$T/out")"
   expect_json "$T/zap.json" site.0.alerts.0.instances.0.uri "https://staging.example.com/"
   ! grep -qF -- "$secret" "$T/zap.json" || fail "secret value found in zap.json"
+}
+
+# trivy copies the source lines of a misconfiguration or secret into its
+# report, and masks only secrets its own rules match.
+trivy_report_redacted() {
+  local secret="FAKE-TRIVY-SECRET-4c2e"
+  printf '%s\n' '{"Results": [{"Misconfigurations": [{"Severity": "HIGH", "Status": "FAIL", "CauseMetadata": {"Provider": "AWS", "Code": {"Lines": [{"Content": "password = \"'"$secret"'\""}]}}}], "Secrets": [{"Severity": "CRITICAL", "Match": "'"$secret"'", "Code": {"Lines": [{"Content": "'"$secret"'"}]}}]}]}' > "$T/raw.json"
+  run "$PY" -I "$REPO/scripts/lib/summarize.py" import trivy "$T/raw.json" "$T/trivy.json"
+  expect_rc 0
+  [[ "$(< "$T/out")" == "1 1 0 0" ]] || fail "counts: $(< "$T/out")"
+  expect_json "$T/trivy.json" Results.0.Misconfigurations.0.CauseMetadata.Provider AWS
+  ! grep -qF -- "$secret" "$T/trivy.json" || fail "secret value found in trivy.json"
 }
 
 # A run stopped before summary.json exists must not leave a partial report.
@@ -807,6 +857,33 @@ install_release_mismatch() {
   [[ -z "$(ls -A "$T/tmp")" ]] || fail "temp files left: $(ls -A "$T/tmp")"
 }
 
+# install_pinned SEMGREP WANT_RC: with --pinned on Linux, where brew, pipx,
+# and go are on PATH, the three release tools still come from their pinned
+# releases. semgrep has no pinned source, so it is left alone: a missing one
+# exits 1, a usable one (SEMGREP=yes) exits 0.
+install_pinned() {
+  release_setup
+  stub_managers
+  stub docker
+  if [[ "$1" == "yes" ]]; then stub semgrep; fi
+  run bash "$T/scripts/install-scanners.sh" --pinned --yes --target "$T/proj"
+  expect_rc "$2"
+  local row tool repo
+  for row in "gitleaks|gitleaks/gitleaks" "trivy|aquasecurity/trivy" "nuclei|projectdiscovery/nuclei"; do
+    IFS='|' read -r tool repo <<< "$row"
+    expect_installed "$tool"
+    grep -qF -- "$(release_url "$repo" "$tool" linux amd64)" "$T/calls.log" \
+      || fail "$tool download: $(< "$T/calls.log")"
+  done
+  ! grep -qE '^(brew|pipx|go|npm|scoop|apt-get|sudo) ' "$T/calls.log" || fail "calls: $(< "$T/calls.log")"
+  if [[ "$1" == "yes" ]]; then
+    ! grep -q '^semgrep: ' "$T/err" || fail "semgrep note: $(< "$T/err")"
+  else
+    grep -qxE '^semgrep: no pinned install method found on (linux|wsl); see https://semgrep\.dev/docs/getting-started/quickstart$' "$T/err" \
+      || fail "no semgrep note: $(< "$T/err")"
+  fi
+}
+
 # install_bad_pins CONTENT: a malformed pins file exits 2 before any download.
 install_bad_pins() {
   release_setup
@@ -955,8 +1032,10 @@ run_test "staging blocks a host under the example config's wildcard entry" examp
 run_test "staging rejects a config with a list item under a non-list key" staging_orphan_list_item
 run_test "staging skips zap when docker cannot reach a daemon" staging_zap_skipped_when_docker_down
 run_test "staging passes --rate-limit to nuclei" staging_rate_limit_reaches_nuclei
+run_test "staging runs zap from a digest-pinned image with its own writable mount outside the report tree" staging_zap_pinned_image_and_mount
 run_test "staging drops HTTP request and response bodies from nuclei.jsonl" staging_nuclei_report_redacted
 run_test "zap reports drop alert evidence and otherinfo" zap_report_redacted
+run_test "trivy reports drop copied source lines and secret matches" trivy_report_redacted
 run_test "a run stopped by SIGTERM leaves no partial report" interrupted_run_leaves_no_report
 
 run_test "setup accepts staging.example.com when production is example.com" setup_answers \
@@ -1000,6 +1079,8 @@ run_test "install --check on Git Bash shows a working semgrep as installed" inst
 run_test "install --check on Git Bash marks semgrep n/a and changes nothing" install_windows_check
 run_test "install --yes on bare Linux x86_64 installs the pinned releases" install_linux_release x86_64 amd64
 run_test "install --yes on bare Linux aarch64 installs the arm64 releases" install_linux_release aarch64 arm64
+run_test "install --pinned uses only pinned releases and exits 1 without semgrep" install_pinned no 1
+run_test "install --pinned exits 0 when semgrep is already usable" install_pinned yes 0
 run_test "install stops at a SHA-256 mismatch and installs nothing more" install_release_mismatch
 run_test "install rejects a pins row with a short sha256" install_bad_pins \
   "gitleaks linux amd64 8.30.1 gitleaks_8.30.1_linux_x64.tar.gz $(printf '%063d' 0) gitleaks\n"

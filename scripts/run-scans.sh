@@ -22,6 +22,10 @@ readonly SCANNERS=(
   "zap|docker|staging|0 1 2|zap.json"
 )
 
+# stable as of 2026-12-21; bump in a reviewed PR with
+# `docker buildx imagetools inspect ghcr.io/zaproxy/zaproxy:stable`
+readonly ZAP_IMAGE="ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+
 # detected_stacks id -> semgrep rulesets
 readonly STACK_RULESETS=(
   "js_ts:p/javascript p/typescript"
@@ -161,7 +165,9 @@ make_report_dir() {
     dir="$root/$stamp-$n"
   done
   out="$dir"
-  raw_dir="$out/.raw"
+  # Unredacted scanner output stays outside the report tree, so a run killed
+  # before cleanup cannot leave it where reports are read or uploaded.
+  raw_dir="$work/raw"
   mkdir -- "$raw_dir"
 }
 
@@ -173,8 +179,8 @@ build_diff_tree() {
     || die "--mode diff needs a git work tree: $target" 2
   git -C "$target" rev-parse --verify --quiet "$base^{commit}" > /dev/null \
     || die "--base is not a commit: $base" 2
-  git -C "$target" diff --name-only --relative -z --diff-filter=ACMR "$base" -- > "$list"
-  git -C "$target" ls-files --others --exclude-standard -z >> "$list"
+  git -c core.fsmonitor=false -C "$target" diff --name-only --relative -z --diff-filter=ACMR "$base" -- > "$list"
+  git -c core.fsmonitor=false -C "$target" ls-files --others --exclude-standard -z >> "$list"
   mkdir -- "$work/tree"
   while IFS= read -r -d '' path; do
     case "$path" in
@@ -205,16 +211,25 @@ build_cmd() {
         --scanners vuln,secret,misconfig --exit-code 0 .) ;;
     nuclei)
       # -omit-raw keeps HTTP request and response bodies (an exposed .env,
-      # say) out of the report.
+      # say) out of the report. -disable-redirects keeps a staging redirect
+      # from carrying payloads to a host the staging guard never checked.
       # shellcheck disable=SC2054  # one comma-separated argument
       cmd=(nuclei -u "$staging_url" -jsonl -o "$2" -silent
         -etags dos,fuzz -es info -rate-limit "$rate_limit" -disable-update-check
-        -omit-raw -omit-template) ;;
+        -omit-raw -omit-template -disable-redirects) ;;
     zap)
-      # Writes zap.json into the mounted raw dir. A localhost target needs
-      # host networking (--network host on Linux, host.docker.internal elsewhere).
-      # The container user (uid 1000) must be able to write raw_dir (mode 700).
-      cmd=(docker run --rm -v "$raw_dir:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable
+      # Writes its report into the mounted dir that holds RAW_REPORT. A
+      # localhost target needs host networking (--network host on Linux,
+      # host.docker.internal elsewhere).
+      local mount="${2%/*}"
+      local prefix=()
+      # Git Bash would rewrite HOST:/zap/wrk:rw into a ;-joined Windows path
+      # list, and Docker Desktop needs a Windows host path.
+      if [[ "$platform" == "windows-gitbash" ]]; then
+        mount="$(cygpath -w -- "$mount")"
+        prefix=(env MSYS_NO_PATHCONV=1)
+      fi
+      cmd=("${prefix[@]}" docker run --rm -v "$mount:/zap/wrk:rw" "$ZAP_IMAGE"
         zap-baseline.py -t "$staging_url" -J "${2##*/}" -I) ;;
     *) die "no command for scanner $1" ;;
   esac
@@ -249,6 +264,15 @@ run_scanner() {
     return 0
   fi
   raw="$raw_dir/$file"
+  # ZAP's container runs as uid 1000, which need not own raw_dir (a GitHub
+  # runner is uid 1001). It writes to its own empty world-writable dir, which
+  # other host users cannot reach because raw_dir stays mode 700. A separate
+  # chmod, since Git Bash's noacl mounts make mkdir -m fail.
+  if [[ "$id" == "zap" ]]; then
+    mkdir -- "$raw_dir/zap"
+    chmod 0777 -- "$raw_dir/zap"
+    raw="$raw_dir/zap/$file"
+  fi
   build_cmd "$id" "$raw"
   # nuclei writes no file when it finds nothing.
   if [[ "$id" == "nuclei" ]]; then : > "$raw"; fi

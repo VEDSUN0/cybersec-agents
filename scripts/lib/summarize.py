@@ -41,6 +41,8 @@ SEMGREP_SECRET_FIELDS = ("lines", "metavars", "dataflow_trace", "fix")
 # to omit them; they are dropped here too in case a version ignores the flag.
 NUCLEI_SECRET_FIELDS = ("request", "response", "curl-command", "extracted-results")
 ZAP_SECRET_FIELDS = ("evidence", "otherinfo")
+# trivy copies source lines into these, and masks only secrets its own rules match.
+TRIVY_SECRET_FIELDS = ("Code", "Match")
 
 
 class ReportError(Exception):
@@ -84,6 +86,11 @@ def count_trivy(data):
     for result in as_list(data.get("Results")):
         for kind in ("Vulnerabilities", "Misconfigurations", "Secrets"):
             for item in as_list(result.get(kind)):
+                for field in TRIVY_SECRET_FIELDS:
+                    item.pop(field, None)
+                cause = item.get("CauseMetadata")
+                if isinstance(cause, dict):
+                    cause.pop("Code", None)
                 if item.get("Status") == "PASS":
                     continue
                 out.append(severity(TRIVY_SEVERITY, item.get("Severity")))
