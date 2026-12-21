@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Hermetic tests for scripts/. No network, no installs.
 # Real scanners and package managers are removed from PATH; each test gets
-# its own temp dir with logging stubs in $T/bin.
+# its own temp dir with logging stubs in $T/bin. Every test also gets stub
+# curl and uname, so no test reaches the network and each test picks the
+# platform it runs as (Linux x86_64 unless it says otherwise).
 set -euo pipefail
 export LC_ALL=C
 
@@ -10,7 +12,7 @@ readonly REPO
 readonly SETUP="$REPO/scripts/setup.sh"
 readonly RUN_SCANS="$REPO/scripts/run-scans.sh"
 readonly INSTALL="$REPO/scripts/install-scanners.sh"
-readonly FAKE_TOOLS=(gitleaks semgrep trivy nuclei docker brew pipx go npm scoop)
+readonly FAKE_TOOLS=(gitleaks semgrep trivy nuclei docker brew pipx go npm scoop apt-get winget sudo)
 
 SUITE_TMP="$(mktemp -d)"
 readonly SUITE_TMP
@@ -34,9 +36,13 @@ dir_has_fake_tool() {
   return 1
 }
 
+# dir_holds_bash DIR: DIR holds the bash running these tests. Windows
+# System32 holds a bash.exe too (the WSL launcher), but not this one.
+dir_holds_bash() { [[ "$1/bash" -ef "$BASH" || "$1/bash.exe" -ef "$BASH" ]]; }
+
 # mirror_without_fake_tools DIR N: link every entry of DIR except the fake
-# tools into a new dir. On Linux, apt puts pipx, go, npm, and docker in
-# /usr/bin next to bash, so dropping the whole dir is not an option.
+# tools into a new dir. On Linux, apt puts pipx, go, npm, docker, and sudo
+# in /usr/bin next to bash, so dropping that dir is not an option.
 mirror_without_fake_tools() {
   local mirror="$SUITE_TMP/path/$2" entry name tool skip
   mkdir -p -- "$mirror"
@@ -57,6 +63,9 @@ build_base_path() {
   for dir in "${dirs[@]}"; do
     [[ -n "$dir" && -d "$dir" ]] || continue
     if dir_has_fake_tool "$dir"; then
+      # Any other dir with a fake tool is dropped whole. On Windows, winget
+      # sits in WindowsApps next to app-alias stubs that cannot be copied.
+      dir_holds_bash "$dir" || continue
       n=$((n + 1))
       dir="$(mirror_without_fake_tools "$dir" "$n")"
     fi
@@ -106,6 +115,35 @@ exit "$code"
 EOF
 chmod +x -- "$SUITE_TMP/stub"
 
+# curl stub: logs argv, then copies $STUB_DIR/www/<file name of the URL> to
+# the -o path. An unknown name exits 22, like curl -f on a 404.
+cat > "$SUITE_TMP/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'curl' >> "$STUB_LOG"
+printf ' %s' "$@" >> "$STUB_LOG"
+printf '\n' >> "$STUB_LOG"
+out=""
+url=""
+while (( $# > 0 )); do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    https://*) url="$1" ;;
+  esac
+  shift
+done
+name="${url##*/}"
+[[ -n "$out" && -n "$name" && -f "$STUB_DIR/www/$name" ]] || exit 22
+cp -- "$STUB_DIR/www/$name" "$out"
+EOF
+
+# uname stub: -m prints $STUB_DIR/uname.m; anything else prints uname.s.
+cat > "$SUITE_TMP/uname" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-m" ]]; then cat -- "$STUB_DIR/uname.m"; else cat -- "$STUB_DIR/uname.s"; fi
+EOF
+chmod +x -- "$SUITE_TMP/curl" "$SUITE_TMP/uname"
+
 # --- helpers (run inside a test's subshell) ---------------------------------
 
 fail() { printf 'assertion failed: %s\n' "$1" >&2; exit 1; }
@@ -115,6 +153,12 @@ stub() {
   cp -- "$SUITE_TMP/stub" "$T/bin/$1"
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" > "$T/bin/$1.fixture"; fi
   if [[ -n "${3:-}" ]]; then printf '%s\n' "$3" > "$T/bin/$1.exit"; fi
+}
+
+# set_platform KERNEL MACHINE: what the uname stub prints for -s and -m.
+set_platform() {
+  printf '%s\n' "$1" > "$T/bin/uname.s"
+  printf '%s\n' "$2" > "$T/bin/uname.m"
 }
 
 # run CMD...: RC gets the exit code; stdout and stderr go to $T/out and $T/err.
@@ -161,7 +205,7 @@ expect_json() {
 # The one report directory a run created.
 report_dir() {
   local dirs=("$T"/proj/.security-reports/*/)
-  (( ${#dirs[@]} == 1 )) && [[ -d "${dirs[0]}" ]] || fail "want exactly one report dir"
+  if (( ${#dirs[@]} != 1 )) || [[ ! -d "${dirs[0]}" ]]; then fail "want exactly one report dir"; fi
   printf '%s' "${dirs[0]%/}"
 }
 
@@ -194,6 +238,9 @@ run_test() {
   T="$(mktemp -d "$SUITE_TMP/t.XXXXXX")"
   mkdir -- "$T/bin" "$T/home"
   : > "$T/calls.log"
+  mkdir -- "$T/bin/www"
+  cp -- "$SUITE_TMP/curl" "$SUITE_TMP/uname" "$T/bin/"
+  set_platform Linux x86_64
   set +e
   (
     set -euo pipefail
@@ -414,6 +461,7 @@ diff_findings() {
 diff_semgrep_redacted() {
   make_repo
   local secret="FAKE-SECRET-7f3a9c"
+  # shellcheck disable=SC2016  # $KEY is a literal semgrep metavariable name
   stub semgrep '{"results": [{"check_id": "hardcoded-key", "path": "b.txt", "extra": {"severity": "WARNING", "message": "hardcoded key", "lines": "key = \"'"$secret"'\"", "metavars": {"$KEY": {"abstract_content": "'"$secret"'"}}, "fix": "key = \"'"$secret"'\""}}], "errors": []}'
   run bash "$RUN_SCANS" --mode diff --target "$T/proj"
   expect_rc 0
@@ -568,6 +616,285 @@ install_no_tty_skips_nuclei_templates() {
   ! grep -q 'update-templates' "$T/calls.log" || fail "templates updated without consent"
 }
 
+# --- install-scanners.sh: Windows, release, and apt-pipx methods ------------
+
+readonly NOT_NATIVE="not native on Windows: run it in WSL or in GitHub Actions CI"
+
+# make_fixtures.py PINS WWW MODE TOOL: for every row of the pins file PINS,
+# write a fixture archive named after its asset into WWW, holding a fake
+# binary that prints "<tool> version 9.9.9" under the row's member name. Then
+# rewrite PINS with the fixtures' real hashes. For TOOL, MODE "evil" puts
+# ../MEMBER and bin/MEMBER in the archive but no MEMBER, and MODE "badsha"
+# pins a hash that does not match.
+cat > "$SUITE_TMP/make_fixtures.py" <<'EOF'
+import hashlib, io, os, sys, tarfile, zipfile
+pins, www, mode, target = sys.argv[1:5]
+
+def fake(tool):
+    return ("#!/usr/bin/env bash\nprintf '%%s\\n' '%s version 9.9.9'\n" % tool).encode()
+
+def build(path, members):
+    if path.endswith(".tar.gz"):
+        with tarfile.open(path, "w:gz") as archive:
+            for name, data in members:
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(data), 0o755
+                archive.addfile(info, io.BytesIO(data))
+    else:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in members:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = 0o100755 << 16
+                archive.writestr(info, data)
+
+rows = []
+with open(pins, encoding="utf-8") as handle:
+    for line in handle:
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        tool, os_, arch, version, asset, _, member = fields
+        members = [(member, fake(tool))]
+        if mode == "evil" and tool == target:
+            members = [("../" + member, fake(tool)), ("bin/" + member, fake(tool))]
+        path = os.path.join(www, asset)
+        build(path, members)
+        with open(path, "rb") as archive:
+            digest = hashlib.sha256(archive.read()).hexdigest()
+        if mode == "badsha" and tool == target:
+            digest = hashlib.sha256(b"not the fixture").hexdigest()
+        rows.append(" ".join([tool, os_, arch, version, asset, digest, member]))
+with open(pins, "w", newline="\n") as handle:
+    handle.write("\n".join(rows) + "\n")
+EOF
+
+# release_setup [MODE [TOOL]]: copy scripts/ to $T/scripts and pin fixture
+# archives, served by the curl stub, in the copy's scanner-pins.txt.
+release_setup() {
+  mkdir -- "$T/proj"
+  cp -R -- "$REPO/scripts" "$T/scripts"
+  "$PY" -I "$SUITE_TMP/make_fixtures.py" "$T/scripts/lib/scanner-pins.txt" "$T/bin/www" \
+    "${1:-good}" "${2:-}"
+}
+
+# pinned TOOL OS ARCH COLUMN: print one column (4 version, 5 asset, 6 sha256,
+# 7 member) of the test copy's pins row.
+pinned() {
+  awk -v t="$1" -v o="$2" -v a="$3" -v c="$4" '$1 == t && $2 == o && $3 == a { print $c }' \
+    "$T/scripts/lib/scanner-pins.txt"
+}
+
+# release_url REPO TOOL OS ARCH: the download URL for that pins row.
+release_url() {
+  printf 'https://github.com/%s/releases/download/v%s/%s' \
+    "$1" "$(pinned "$2" "$3" "$4" 4)" "$(pinned "$2" "$3" "$4" 5)"
+}
+
+expect_installed() {
+  [[ -f "$T/home/.local/bin/$1" && -x "$T/home/.local/bin/$1" ]] || fail "$1 is not installed"
+  grep -qE "^$1 +installed +$1 version 9\.9\.9 " "$T/out" || fail "table row for $1: $(< "$T/out")"
+}
+
+expect_note_once() {
+  [[ "$(grep -cxF "semgrep: $NOT_NATIVE" "$T/err")" == 1 ]] || fail "semgrep note: $(< "$T/err")"
+}
+
+# On Git Bash, winget installs gitleaks and trivy at the pinned version, and
+# nuclei, which has no winget package, comes from its pinned release.
+install_windows() {
+  release_setup
+  set_platform MINGW64_NT-10.0-26100 x86_64
+  stub winget
+  stub docker
+  run bash "$T/scripts/install-scanners.sh" --yes --target "$T/proj"
+  grep -qx "winget install --id Gitleaks.Gitleaks --exact --source winget --version $(pinned gitleaks windows amd64 4)" "$T/calls.log" \
+    || fail "gitleaks winget call: $(< "$T/calls.log")"
+  grep -qx "winget install --id AquaSecurity.Trivy --exact --source winget --version $(pinned trivy windows amd64 4)" "$T/calls.log" \
+    || fail "trivy winget call: $(< "$T/calls.log")"
+  grep -qE -- "^curl -fsSL --proto =https --proto-redir =https --tlsv1\.2 -o [^ ]+ $(release_url projectdiscovery/nuclei nuclei windows amd64)$" "$T/calls.log" \
+    || fail "nuclei download: $(< "$T/calls.log")"
+  [[ "$(grep -c '^curl ' "$T/calls.log")" == 1 ]] || fail "curl calls: $(< "$T/calls.log")"
+  [[ -f "$T/home/.local/bin/nuclei.exe" ]] || fail "nuclei.exe not installed: $(< "$T/err")"
+  ! grep -qE '^(apt-get|sudo|pipx|scoop|brew|go) ' "$T/calls.log" || fail "calls: $(< "$T/calls.log")"
+  expect_note_once
+  grep -qE "^semgrep +n/a .*; $NOT_NATIVE$" "$T/out" || fail "semgrep row: $(< "$T/out")"
+}
+
+# With every other required tool present, a missing semgrep on Windows
+# leaves the exit code at 0.
+install_windows_semgrep_not_counted() {
+  mkdir -- "$T/proj"
+  set_platform MINGW64_NT-10.0-26100 x86_64
+  stub gitleaks
+  stub trivy
+  stub nuclei
+  stub docker
+  run bash "$INSTALL" --yes --target "$T/proj"
+  expect_rc 0
+  expect_note_once
+  grep -qE "^semgrep +n/a .*; $NOT_NATIVE$" "$T/out" || fail "semgrep row: $(< "$T/out")"
+  ! grep -qE '^(winget|scoop|pipx|apt-get|sudo|curl) ' "$T/calls.log" || fail "calls: $(< "$T/calls.log")"
+}
+
+# A semgrep that works on Windows (installed some other way) is just installed.
+install_windows_semgrep_present() {
+  mkdir -- "$T/proj"
+  set_platform MINGW64_NT-10.0-26100 x86_64
+  stub semgrep
+  run bash "$INSTALL" --check --target "$T/proj"
+  expect_rc 0
+  grep -qE '^semgrep +installed .*\(required\)$' "$T/out" || fail "semgrep row: $(< "$T/out")"
+}
+
+install_windows_check() {
+  mkdir -- "$T/proj"
+  set_platform MINGW64_NT-10.0-26100 x86_64
+  printf 'keep\n' > "$T/home/.profile"
+  stub winget
+  stub scoop
+  local before
+  before="$(ls -lAR "$T/home")"
+  run bash "$INSTALL" --check --target "$T/proj"
+  expect_rc 0
+  grep -qE '^TOOL +STATUS +VERSION +NEEDED_FOR$' "$T/out" || fail "no table header: $(< "$T/out")"
+  grep -qE "^semgrep +n/a .*; $NOT_NATIVE$" "$T/out" || fail "semgrep row: $(< "$T/out")"
+  grep -qE '^gitleaks +missing ' "$T/out" || fail "gitleaks row: $(< "$T/out")"
+  expect_no_calls
+  [[ "$(ls -lAR "$T/home")" == "$before" ]] || fail "HOME changed"
+  [[ ! -e "$T/home/.local" ]] || fail "created $T/home/.local"
+}
+
+# install_linux_release MACHINE ARCH: on bare Linux, all three release tools
+# come from their pinned releases for that CPU.
+install_linux_release() {
+  release_setup
+  set_platform Linux "$1"
+  stub semgrep
+  stub docker
+  run bash "$T/scripts/install-scanners.sh" --yes --target "$T/proj"
+  expect_rc 0
+  local row tool repo
+  for row in "gitleaks|gitleaks/gitleaks" "trivy|aquasecurity/trivy" "nuclei|projectdiscovery/nuclei"; do
+    IFS='|' read -r tool repo <<< "$row"
+    expect_installed "$tool"
+    grep -qE -- "^curl -fsSL --proto =https --proto-redir =https --tlsv1\.2 -o [^ ]+ $(release_url "$repo" "$tool" linux "$2")$" "$T/calls.log" \
+      || fail "$tool download: $(< "$T/calls.log")"
+  done
+  [[ "$("$T/home/.local/bin/gitleaks" --version)" == "gitleaks version 9.9.9" ]] || fail "gitleaks --version"
+  [[ "$(grep -cxF "note: add $T/home/.local/bin to PATH" "$T/err")" == 1 ]] || fail "PATH note: $(< "$T/err")"
+}
+
+# A pinned hash that does not match stops the run: trivy is not installed,
+# and nuclei, the next release tool, is never downloaded.
+install_release_mismatch() {
+  release_setup badsha trivy
+  set_platform Linux x86_64
+  stub semgrep
+  stub docker
+  mkdir -- "$T/tmp"
+  run env TMPDIR="$T/tmp" bash "$T/scripts/install-scanners.sh" --yes --target "$T/proj"
+  expect_rc 1
+  local asset want got
+  asset="$(pinned trivy linux amd64 5)"
+  want="$(pinned trivy linux amd64 6)"
+  got="$("$PY" -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$T/bin/www/$asset")"
+  grep -qxF "error: SHA-256 mismatch for $asset: expected $want, got $got; nothing installed" "$T/err" \
+    || fail "no mismatch error: $(< "$T/err")"
+  [[ "$(ls -A "$T/home/.local/bin")" == "gitleaks" ]] || fail "bin dir: $(ls -A "$T/home/.local/bin")"
+  [[ "$(grep -c '^curl ' "$T/calls.log")" == 2 ]] || fail "curl calls: $(< "$T/calls.log")"
+  ! grep -q 'nuclei' "$T/calls.log" || fail "nuclei attempted after a mismatch: $(< "$T/calls.log")"
+  ! grep -qE '^TOOL ' "$T/out" || fail "run went on to the table"
+  [[ -z "$(ls -A "$T/tmp")" ]] || fail "temp files left: $(ls -A "$T/tmp")"
+}
+
+# install_bad_pins CONTENT: a malformed pins file exits 2 before any download.
+install_bad_pins() {
+  release_setup
+  set_platform Linux x86_64
+  printf '%b' "$1" > "$T/scripts/lib/scanner-pins.txt"
+  run bash "$T/scripts/install-scanners.sh" --yes --target "$T/proj"
+  expect_rc 2
+  grep -qE '^error: .*scanner-pins\.txt line [0-9]+: ' "$T/err" || fail "no pins error: $(< "$T/err")"
+  expect_no_calls
+  [[ ! -e "$T/home/.local" ]] || fail "created $T/home/.local"
+}
+
+install_release_member_missing() {
+  release_setup evil gitleaks
+  set_platform Linux x86_64
+  stub semgrep
+  stub docker
+  mkdir -- "$T/tmp"
+  run env TMPDIR="$T/tmp" bash "$T/scripts/install-scanners.sh" --yes --target "$T/proj"
+  expect_rc 1
+  grep -qx 'warning: install of gitleaks failed: archive has 0 entries named gitleaks, want 1' "$T/err" \
+    || fail "no member warning: $(< "$T/err")"
+  [[ -z "$(find "$T" -name gitleaks -print)" ]] || fail "wrote $(find "$T" -name gitleaks -print)"
+  [[ -z "$(ls -A "$T/tmp")" ]] || fail "temp files left: $(ls -A "$T/tmp")"
+  expect_installed trivy
+  expect_installed nuclei
+  [[ "$(ls -A "$T/home/.local/bin")" == $'nuclei\ntrivy' ]] || fail "bin dir: $(ls -A "$T/home/.local/bin")"
+}
+
+install_release_no_tty() {
+  release_setup
+  set_platform Linux x86_64
+  RC=0
+  bash "$T/scripts/install-scanners.sh" --target "$T/proj" < /dev/null > "$T/out" 2> "$T/err" || RC=$?
+  expect_rc 1
+  ! grep -q '^curl' "$T/calls.log" || fail "network before consent: $(< "$T/calls.log")"
+  [[ ! -e "$T/home/.local" ]] || fail "created $T/home/.local without consent"
+}
+
+# trivy has no Windows arm64 pin, so with no package manager there is no
+# method for it; gitleaks does have one.
+install_no_pin_for_arch() {
+  release_setup
+  set_platform MINGW64_NT-10.0-26100 aarch64
+  run bash "$T/scripts/install-scanners.sh" --yes --target "$T/proj"
+  grep -qxF 'trivy: no supported install method found on windows-gitbash; see https://trivy.dev/latest/getting-started/installation/' "$T/err" \
+    || fail "no trivy docs line: $(< "$T/err")"
+  ! grep -q 'trivy' "$T/calls.log" || fail "trivy download: $(< "$T/calls.log")"
+  grep -qF -- "$(release_url gitleaks/gitleaks gitleaks windows arm64)" "$T/calls.log" \
+    || fail "gitleaks arm64 download: $(< "$T/calls.log")"
+  [[ -f "$T/home/.local/bin/gitleaks.exe" ]] || fail "gitleaks.exe not installed"
+}
+
+# install_apt_pipx UID: semgrep with no pipx but apt-get. The apt-get stub
+# drops a pipx stub into $T/bin, as apt would.
+install_apt_pipx() {
+  mkdir -- "$T/proj"
+  cp -- "$SUITE_TMP/stub" "$T/bin/sudo"
+  cat > "$T/bin/apt-get" <<EOF
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "\$*" >> "\$STUB_LOG"
+cp -- "$SUITE_TMP/stub" "\$STUB_DIR/pipx"
+EOF
+  cat > "$T/bin/id" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' '$1'
+EOF
+  chmod +x -- "$T/bin/apt-get" "$T/bin/id"
+  run bash "$INSTALL" --yes --target "$T/proj"
+  if [[ "$1" == 0 ]]; then
+    grep -qx 'apt-get install -y pipx' "$T/calls.log" || fail "calls: $(< "$T/calls.log")"
+    ! grep -q '^sudo' "$T/calls.log" || fail "sudo as root: $(< "$T/calls.log")"
+    grep -qx 'pipx install semgrep' "$T/calls.log" || fail "no pipx install: $(< "$T/calls.log")"
+  else
+    grep -qx 'sudo apt-get install -y pipx' "$T/calls.log" || fail "calls: $(< "$T/calls.log")"
+  fi
+}
+
+# run_scans_semgrep_reason KERNEL REASON: diff mode with no semgrep.
+run_scans_semgrep_reason() {
+  make_repo
+  set_platform "$1" x86_64
+  run bash "$RUN_SCANS" --mode diff --target "$T/proj"
+  expect_rc 0
+  expect_json "$(report_dir)/summary.json" scanners.semgrep.status skipped
+  expect_json "$(report_dir)/summary.json" scanners.semgrep.reason "$2"
+}
+
 # --- repo hygiene -----------------------------------------------------------
 
 shell_files() { find "$REPO" -name .git -prune -o -type f -name '*.sh' -print; }
@@ -667,6 +994,28 @@ run_test "install --yes uses a package manager and never installs docker" instal
 run_test "install --check marks a tool whose --version fails as broken" install_check_broken_tool
 run_test "install --yes updates nuclei templates" install_yes_updates_nuclei_templates
 run_test "install without a terminal or --yes leaves nuclei templates alone" install_no_tty_skips_nuclei_templates
+run_test "install --yes on Git Bash uses pinned winget and the pinned nuclei release" install_windows
+run_test "install on Git Bash does not count a missing semgrep as missing" install_windows_semgrep_not_counted
+run_test "install --check on Git Bash shows a working semgrep as installed" install_windows_semgrep_present
+run_test "install --check on Git Bash marks semgrep n/a and changes nothing" install_windows_check
+run_test "install --yes on bare Linux x86_64 installs the pinned releases" install_linux_release x86_64 amd64
+run_test "install --yes on bare Linux aarch64 installs the arm64 releases" install_linux_release aarch64 arm64
+run_test "install stops at a SHA-256 mismatch and installs nothing more" install_release_mismatch
+run_test "install rejects a pins row with a short sha256" install_bad_pins \
+  "gitleaks linux amd64 8.30.1 gitleaks_8.30.1_linux_x64.tar.gz $(printf '%063d' 0) gitleaks\n"
+run_test "install rejects a pins row whose member has a path" install_bad_pins \
+  "gitleaks linux amd64 8.30.1 gitleaks_8.30.1_linux_x64.tar.gz $(printf '%064d' 0) ../x\n"
+run_test "install rejects a duplicate pins row" install_bad_pins \
+  "# ok\ntrivy linux amd64 0.77.0 trivy_0.77.0_Linux-64bit.tar.gz $(printf '%064d' 0) trivy\ntrivy linux amd64 0.77.0 trivy_0.77.0_Linux-64bit.tar.gz $(printf '%064d' 0) trivy\n"
+run_test "install rejects an archive without the exact binary member" install_release_member_missing
+run_test "install without a terminal or --yes makes no network call" install_release_no_tty
+run_test "install offers no release where no pin exists for the arch" install_no_pin_for_arch
+run_test "install uses sudo apt-get to get pipx when not root" install_apt_pipx 1000
+run_test "install uses apt-get without sudo as root, then pipx" install_apt_pipx 0
+run_test "run-scans skips semgrep on Git Bash with the Windows reason" run_scans_semgrep_reason \
+  MINGW64_NT-10.0-26100 "semgrep does not run natively on Windows; run it in WSL or CI"
+run_test "run-scans skips a missing semgrep on Linux as not installed" run_scans_semgrep_reason \
+  Linux "not installed"
 
 run_test "bash -n passes on every .sh file" all_scripts_parse
 run_test "no eval, backticks, or CRLF in .sh files" no_eval_backticks_or_crlf

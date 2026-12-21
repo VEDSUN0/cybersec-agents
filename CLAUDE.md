@@ -54,6 +54,23 @@ These rules apply to every agent and person who edits this repo. A change that b
 - Reports must never contain secret values. Run scanners in redacting mode (`gitleaks --redact`, `nuclei -omit-raw`), and strip fields that copy matched source or HTTP traffic before a report is saved to `.security-reports/`: semgrep `extra.lines`, `extra.metavars`, `extra.dataflow_trace`, `extra.fix`; nuclei `request`, `response`, `curl-command`, `extracted-results`; ZAP `evidence`, `otherinfo`.
 - Keep `.env` files, `security-config.yaml`, and `.security-reports/` out of git.
 
+## Installing scanners
+
+- `scripts/install-scanners.sh` asks before every install command and before any download. `--yes` is the only way to skip the question. With no terminal and no `--yes`, it installs nothing.
+- Install with a package manager first: brew, winget, scoop, pipx, go, or npm.
+- When no package manager can install gitleaks, trivy, or nuclei, the script downloads one official GitHub release asset. Its version and SHA-256 are pinned in `scripts/lib/scanner-pins.txt`. The script reads and validates that file and never sources it. A malformed row stops the script (exit 2) before any download.
+- A pinned hash is reviewed in a PR. A release's own checksums file comes from the same place as the asset, so whoever can replace the asset can replace that file too. A hash pinned in this repo would also have to get past code review.
+- A SHA-256 mismatch stops the run at once (exit 1). Nothing is installed for that tool and no later tool is tried. Do not retry with another source.
+- The release binary is the one archive member named in the pins row, written to `~/.local/bin` through a temp file. Nothing else in the archive is extracted.
+- winget installs use the version pinned in `scripts/lib/scanner-pins.txt`. brew, scoop, pipx, go, and npm install their current version.
+- To bump a pinned version: copy each asset's hash from that release's official `*_checksums.txt`, list the archive (`tar -tzf` or `unzip -l`) to confirm the member name, change every row of that tool, and get the change reviewed in a PR.
+- Platforms:
+  - macOS uses brew. There are no macOS release pins.
+  - Linux and WSL use brew, pipx, or go, then `apt-get install pipx` for pipx tools, then the pinned linux release.
+  - Native Windows (Git Bash) uses winget, scoop, or go, then the pinned windows release. nuclei has no winget package.
+  - semgrep does not run natively on Windows. On Git Bash, `install-scanners.sh` shows it as `n/a` and does not count it as missing, and `run-scans.sh` marks it `skipped`. Run semgrep in WSL or in GitHub Actions CI.
+  - The OWASP ZAP baseline needs a running Docker: Docker Desktop on Windows and macOS, with WSL integration turned on for WSL.
+
 ## Known-safe entries
 
 - Commit `known-safe.yaml`. Every suppression goes through code review.
@@ -68,9 +85,11 @@ These rules apply to every agent and person who edits this repo. A change that b
 - `security-config.example.yaml`: reference config. Documents every key the agents read.
 - `known-safe.example.yaml`: reference false-positive allowlist.
 - `scripts/setup.sh`: detects the stack and writes `security-config.yaml` into the target project.
-- `scripts/install-scanners.sh`: checks for, and installs through package managers, gitleaks, semgrep, trivy, nuclei, docker, and the optional LLM tools. `--check` changes nothing.
+- `scripts/install-scanners.sh`: checks for and installs gitleaks, semgrep, trivy, nuclei, docker, and the optional LLM tools, as "Installing scanners" describes. `--check` prints the status table and changes nothing.
 - `scripts/run-scans.sh`: runs the scanners in `diff`, `full`, or `staging` mode and writes reports and `summary.json` to `.security-reports/<UTC time>/`.
 - `scripts/lib/common.sh`: shared shell helpers. The production-domain rule, staging URL validation, and the `security-config.yaml` reader live here.
 - `scripts/lib/summarize.py`: parses scanner reports, redacts them, maps severities, and writes `summary.json`. Standard library only.
+- `scripts/lib/scanner-pins.txt`: pinned version, asset, SHA-256, and binary name of each release download, per tool, OS, and CPU.
+- `scripts/lib/release.py`: checks a downloaded asset against its pinned SHA-256 (exit 3 on a mismatch), then writes the one named binary out of the `.tar.gz` or `.zip` atomically. Standard library only.
 - `tests/test-scripts.sh`: hermetic tests for the scripts. Run `bash tests/test-scripts.sh`.
 - `CLAUDE.md`: these standards.

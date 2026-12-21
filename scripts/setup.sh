@@ -7,7 +7,7 @@ IFS=$'\n\t'
 umask 022
 export LC_ALL=C
 
-# shellcheck source=lib/common.sh
+# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib/common.sh"
 
 readonly CONFIG_NAME="security-config.yaml"

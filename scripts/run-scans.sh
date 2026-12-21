@@ -10,10 +10,8 @@ umask 077
 export LC_ALL=C
 
 lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib"
-# shellcheck source=lib/common.sh
+# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$lib_dir/common.sh"
-
-readonly LEVELS=(CRITICAL HIGH MEDIUM LOW)
 
 # id|binary|modes|exit codes that still mean "ran"|report file
 readonly SCANNERS=(
@@ -56,6 +54,7 @@ results=()
 
 # A run that stops before summary.json exists leaves no report dir behind:
 # a report is written whole or not at all.
+# shellcheck disable=SC2317  # run by the EXIT trap
 cleanup() {
   if [[ -n "$raw_dir" ]]; then rm -rf -- "$raw_dir"; fi
   if [[ -n "$out" ]] && (( summary_done == 0 )); then rm -rf -- "$out"; fi
@@ -105,8 +104,9 @@ parse_args() {
   done
   [[ "$mode" =~ ^(diff|full|staging)$ ]] || usage_error "--mode must be diff, full, or staging"
   [[ "$fail_on" =~ ^(CRITICAL|HIGH|MEDIUM|LOW)$ ]] || usage_error "--fail-on must be CRITICAL, HIGH, MEDIUM, or LOW"
-  [[ "$rate_limit" =~ ^[1-9][0-9]{0,3}$ ]] && (( rate_limit <= 1000 )) \
-    || usage_error "--rate-limit must be a whole number from 1 to 1000"
+  if [[ ! "$rate_limit" =~ ^[1-9][0-9]{0,3}$ ]] || (( rate_limit > 1000 )); then
+    usage_error "--rate-limit must be a whole number from 1 to 1000"
+  fi
   [[ "$base" =~ ^[A-Za-z0-9._/~^@{}][A-Za-z0-9._/~^@{}-]*$ ]] || usage_error "--base is not a valid git ref"
   [[ -d "$target" ]] || die "--target is not a directory: $target" 2
   target="$(cd -- "$target" && pwd -P)"
@@ -200,11 +200,13 @@ build_cmd() {
     semgrep)
       cmd=(semgrep scan --metrics=off --json --output "$2" "${rulesets[@]}" .) ;;
     trivy)
+      # shellcheck disable=SC2054  # one comma-separated argument
       cmd=(trivy fs --quiet --format json --output "$2"
         --scanners vuln,secret,misconfig --exit-code 0 .) ;;
     nuclei)
       # -omit-raw keeps HTTP request and response bodies (an exposed .env,
       # say) out of the report.
+      # shellcheck disable=SC2054  # one comma-separated argument
       cmd=(nuclei -u "$staging_url" -jsonl -o "$2" -silent
         -etags dos,fuzz -es info -rate-limit "$rate_limit" -disable-update-check
         -omit-raw -omit-template) ;;
@@ -232,10 +234,14 @@ skip_all() {
 
 # run_scanner ROW: run one scanner and record its result.
 run_scanner() {
-  local id bin modes ok_exits file raw rc=0 counts status
+  local id bin modes ok_exits file raw rc=0 counts status reason
   IFS='|' read -r id bin modes ok_exits file <<< "$1"
   if ! command -v "$bin" > /dev/null 2>&1; then
-    record "$id" skipped "not installed" "" 0 0 0 0
+    reason="not installed"
+    if [[ "$id" == "semgrep" && "$platform" == "windows-gitbash" ]]; then
+      reason="semgrep does not run natively on Windows; run it in WSL or CI"
+    fi
+    record "$id" skipped "$reason" "" 0 0 0 0
     return 0
   fi
   if [[ "$id" == "zap" ]] && ! docker info > /dev/null 2>&1; then
@@ -285,6 +291,8 @@ main() {
   # Staging guard runs before any directory is created or any tool is run.
   if [[ "$mode" == "staging" ]]; then load_staging_target; else load_rulesets; fi
   find_python
+  # Only a skip reason depends on the platform, so an unknown one is not an error.
+  detect_platform || true
   started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   work="$(mktemp -d)"
   scan_root="$target"
