@@ -7,6 +7,9 @@ IFS=$'\n\t'
 umask 022
 export LC_ALL=C
 
+# shellcheck source=lib/common.sh
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib/common.sh"
+
 readonly CONFIG_NAME="security-config.yaml"
 readonly AUTH_TYPES=(none session_cookie jwt oauth_oidc api_key mixed)
 
@@ -39,10 +42,6 @@ readonly SECURITY_HEADERS=(
 readonly FORBIDDEN_DATA=(passwords api_keys session_tokens audio transcripts pii)
 
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$'
-readonly DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
-readonly IPV4_RE='^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'
-readonly URL_RE='^(https?)://([^/:]+)(:([0-9]{1,5}))?(/.*)?$'
-readonly PATH_RE='^/[A-Za-z0-9._~/-]*$'
 
 force=0
 interactive=1
@@ -59,9 +58,7 @@ auth_type=""
 yes_no=""
 module_values=()
 
-die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 warn() { printf 'invalid: %s\n' "$1" >&2; }
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 join_list() {
   local out="" item
@@ -135,57 +132,29 @@ parse_name() {
   project_name="$1"
 }
 
-valid_domain() { (( ${#1} <= 253 )) && [[ "$1" =~ $DOMAIN_RE ]]; }
-
 parse_domains() {
   local raw item items=()
-  raw="$(lower "${1//[[:space:]]/}")"
+  raw="${1//[[:space:]]/}"
   prod_domains=()
   [[ -n "$raw" ]] || return 0
   IFS=',' read -r -a items <<< "$raw"
   for item in "${items[@]}"; do
     [[ -n "$item" ]] || continue
-    valid_domain "$item" || { warn "not a hostname: $item"; prod_domains=(); return 1; }
+    item="$(normalize_host "$item")"
+    valid_prod_entry "$item" || { warn "$lib_reason"; prod_domains=(); return 1; }
     prod_domains+=("$item")
   done
 }
 
-valid_host() {
-  local octet octets=()
-  [[ "$1" == "localhost" ]] && return 0
-  valid_domain "$1" && return 0
-  [[ "$1" =~ $IPV4_RE ]] || return 1
-  IFS='.' read -r -a octets <<< "$1"
-  for octet in "${octets[@]}"; do
-    (( 10#$octet <= 255 )) || return 1
-  done
-}
-
 parse_staging() {
-  local scheme host port path domain
   staging_url=""
   [[ -n "$1" ]] || return 0
-  [[ "$1" =~ $URL_RE ]] || { warn "staging URL must be http(s)://host[:port][/path]"; return 1; }
-  scheme="${BASH_REMATCH[1]}"
-  host="$(lower "${BASH_REMATCH[2]}")"
-  port="${BASH_REMATCH[4]}"
-  path="${BASH_REMATCH[5]}"
-  valid_host "$host" || { warn "staging host must be a hostname, localhost, or IPv4: $host"; return 1; }
-  if [[ -n "$port" ]]; then
-    (( 10#$port >= 1 && 10#$port <= 65535 )) || { warn "port out of range: $port"; return 1; }
-    port=":$((10#$port))"
-  fi
-  if [[ -n "$path" && ! "$path" =~ $PATH_RE ]]; then
-    warn "staging path may only use A-Z a-z 0-9 . _ ~ / - (no query, fragment, or userinfo)"
+  parse_staging_url "$1" || { warn "$lib_reason"; return 1; }
+  if prod_match "$parsed_host" ${prod_domains[@]+"${prod_domains[@]}"}; then
+    warn "$lib_reason"
     return 1
   fi
-  for domain in ${prod_domains[@]+"${prod_domains[@]}"}; do
-    if [[ "$host" == "$domain" || "$host" == *".$domain" ]]; then
-      warn "staging host $host is production domain $domain or under it"
-      return 1
-    fi
-  done
-  staging_url="$scheme://$host$port$path"
+  staging_url="$parsed_url"
 }
 
 parse_auth() {
@@ -229,10 +198,13 @@ collect_answers() {
   default_name="${target##*/}"
   if (( interactive == 1 )); then
     printf 'Detected stacks: %s\n' "$(stack_summary)" >&2
+    printf '%s\n' \
+      "Production domains are never actively tested. example.com blocks example.com" \
+      "and www.example.com only; *.example.com blocks it and every subdomain." >&2
   fi
   ask "Project name [$default_name]" "$default_name" parse_name
   ask "Production domains, comma-separated (blank for none)" "" parse_domains
-  ask "Staging URL for active tests (blank for none)" "" parse_staging
+  ask "Staging URL for active tests, https:// or http://localhost (blank for none)" "" parse_staging
   ask "Auth type ($(join_list "${AUTH_TYPES[@]}")) [none]" "none" parse_auth
   for row in "${MODULE_TABLE[@]}"; do
     ask "Enable ${row%%:*} (${row#*:})? [y/N]" "n" parse_yes_no
@@ -265,7 +237,8 @@ project:
   name: "$project_name"
   # Allowed: js_ts, python, go, dotnet, ruby, docker, terraform.
   detected_stacks: $(flow_list ${stacks[@]+"${stacks[@]}"})
-  # Never targets of active scanning. Subdomains count too.
+  # Never targets of active scanning. example.com blocks example.com and
+  # www.example.com; *.example.com blocks example.com and every subdomain.
   production_domains: $(flow_list ${prod_domains[@]+"${prod_domains[@]}"})
   # The only URL active tests may hit. Empty means no active testing.
   staging_url: "$staging_url"

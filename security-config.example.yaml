@@ -20,15 +20,19 @@ project:
     - "docker"
 
   # Production hostnames. These are NEVER targets of active DAST, fuzzing,
-  # brute force, or any other active scanning. A subdomain match also
-  # counts: listing example.com also blocks api.example.com.
+  # brute force, or any other active scanning. Matching is case-insensitive:
+  #   "example.com"    blocks example.com and www.example.com only.
+  #                    staging.example.com stays allowed.
+  #   "*.example.com"  blocks every subdomain at any depth, and example.com.
   # Agents only read these hosts passively (for example public headers).
   production_domains:
     - "example.com"
     - "app.example.com"
+    - "*.internal.example.com"
 
-  # The only URL active tests may hit. Must not be, or sit under, a
-  # production domain. Empty ("") means no active testing at all.
+  # The only URL active tests may hit. Must be https://, or http:// on
+  # localhost or 127.0.0.1, and must not be blocked by production_domains.
+  # No userinfo, query, or fragment. Empty ("") means no active testing.
   staging_url: "https://staging.example-test.net"
 
 # ---------------------------------------------------------------------------
