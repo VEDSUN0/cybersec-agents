@@ -91,5 +91,7 @@ These rules apply to every agent and person who edits this repo. A change that b
 - `scripts/lib/summarize.py`: parses scanner reports, redacts them, maps severities, and writes `summary.json`. Standard library only.
 - `scripts/lib/scanner-pins.txt`: pinned version, asset, SHA-256, and binary name of each release download, per tool, OS, and CPU.
 - `scripts/lib/release.py`: checks a downloaded asset against its pinned SHA-256 (exit 3 on a mismatch), then writes the one named binary out of the `.tar.gz` or `.zip` atomically. Standard library only.
+- `.claude/agents/`: the Claude Code subagents. `security-lead` runs the scans and fans out to `appsec-scanner`, `auth-logic-auditor`, `widget-ai-auditor`, and `dast-staging`. No agent may write or edit files.
 - `tests/test-scripts.sh`: hermetic tests for the scripts. Run `bash tests/test-scripts.sh`.
+- `tests/test-agents.sh`: validates the agent files (frontmatter, model, tools, description length, no secrets or placeholders). Needs PyYAML. Run `bash tests/test-agents.sh`.
 - `CLAUDE.md`: these standards.
