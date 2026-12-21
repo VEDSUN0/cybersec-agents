@@ -38,7 +38,12 @@ These rules apply to every agent and person who edits this repo. A change that b
 - Active testing means DAST, fuzzing, brute force, crawling with payloads, and any request meant to change state or trigger a fault.
 - Run active tests only against `project.staging_url` in `security-config.yaml`.
 - An empty `staging_url` means no active testing at all.
-- Never send active tests to a host in `project.production_domains` or to any subdomain of one.
+- `staging_url` must be `https://`. Plain `http://` is allowed only for `localhost` and `127.0.0.1`.
+- Never send active tests to a host that `project.production_domains` blocks. Compare hostnames lowercased, with one trailing dot removed:
+  - `example.com` blocks `example.com` and `www.example.com`. Other subdomains, such as `staging.example.com`, are allowed.
+  - `*.example.com` blocks every subdomain at any depth, and `example.com` itself.
+  - Any other entry shape is a config error. Stop.
+- `scripts/lib/common.sh` (`prod_match`, `staging_guard`) is the only implementation of this rule. Do not reimplement it.
 - Check the target host against `production_domains` immediately before each active run, not only at setup.
 - Passive reads of production (public headers, TLS settings, DNS) are allowed.
 
@@ -46,6 +51,7 @@ These rules apply to every agent and person who edits this repo. A change that b
 
 - Never print, log, or write a secret to a report, a commit, or a terminal.
 - Never write the data types listed in `privacy_invariants` into reports. Redact them and report the location instead.
+- Reports must never contain secret values. Run scanners in redacting mode (`gitleaks --redact`), and strip fields that copy matched source (semgrep `extra.lines`, `extra.metavars`, `extra.dataflow_trace`) before a report is saved to `.security-reports/`.
 - Keep `.env` files, `security-config.yaml`, and `.security-reports/` out of git.
 
 ## Known-safe entries
@@ -62,4 +68,9 @@ These rules apply to every agent and person who edits this repo. A change that b
 - `security-config.example.yaml`: reference config. Documents every key the agents read.
 - `known-safe.example.yaml`: reference false-positive allowlist.
 - `scripts/setup.sh`: detects the stack and writes `security-config.yaml` into the target project.
+- `scripts/install-scanners.sh`: checks for, and installs through package managers, gitleaks, semgrep, trivy, nuclei, docker, and the optional LLM tools. `--check` changes nothing.
+- `scripts/run-scans.sh`: runs the scanners in `diff`, `full`, or `staging` mode and writes reports and `summary.json` to `.security-reports/<UTC time>/`.
+- `scripts/lib/common.sh`: shared shell helpers. The production-domain rule, staging URL validation, and the `security-config.yaml` reader live here.
+- `scripts/lib/summarize.py`: parses scanner reports, redacts them, maps severities, and writes `summary.json`. Standard library only.
+- `tests/test-scripts.sh`: hermetic tests for the scripts. Run `bash tests/test-scripts.sh`.
 - `CLAUDE.md`: these standards.
