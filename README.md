@@ -105,7 +105,7 @@ Exit `0` means nothing at or above `--fail-on` (default `HIGH`) and no scanner e
 
 ## The Bash guard hook
 
-`.claude/settings.json` runs `.claude/hooks/pre-bash-guard.sh` before every Bash command Claude runs. The hook denies these commands:
+`.claude/settings.json` runs `.claude/hooks/pre-bash-guard.sh` before every Bash and PowerShell command Claude runs. The hook denies these Bash commands:
 
 - A `git commit` or `git push` that adds `.env`, `.env.*` other than `.env.example`, `*.pem`, or `*.key`.
 - A `git commit` or `git push` whose diff matches a built-in secret pattern, such as an AWS access key, a private key, or a GitHub, Slack, or Stripe token. When gitleaks is installed, a gitleaks finding is also a deny.
@@ -115,7 +115,7 @@ An active scanner's URL must also point at the `staging_url` host itself.
 
 The hook fails closed. Unparseable input, a missing `security-config.yaml` for a scanner command, or a target it cannot read is a deny. An internal error exits 2, which blocks the call.
 
-The hook reads only the command text and the repo as it is before the command runs. It does not see inside scripts the command runs, or files the same command writes before it commits. It guards the Bash tool only.
+The hook reads only the command text and the repo as it is before the command runs. It does not see inside scripts the command runs, or files the same command writes before it commits. It parses Bash only, so it denies any PowerShell command that mentions `git commit`, `git push`, or a scanner, and Claude reruns it with the Bash tool.
 
 ## CI
 

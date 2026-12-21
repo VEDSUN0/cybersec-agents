@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Claude Code PreToolUse hook for the Bash tool. Reads the hook JSON on stdin and denies
-#   - git commit / git push that would ship a blocked file name or a secret, and
-#   - an active scanner aimed at a host that project.production_domains blocks.
+# Claude Code PreToolUse hook for the Bash and PowerShell tools. Reads the hook JSON on
+# stdin and denies
+#   - git commit / git push that would ship a blocked file name or a secret,
+#   - an active scanner aimed at a host that project.production_domains blocks, or at
+#     any host other than the project.staging_url host, and
+#   - any PowerShell command that mentions git commit, git push, or a scanner, since only
+#     Bash commands are parsed; those must go through the Bash tool.
 # The production rule comes from scripts/lib/common.sh (prod_match); it is not reimplemented here.
 #
 # Allow: exit 0, empty stdout. Deny: exit 0, one PreToolUse deny JSON object on stdout.
@@ -66,6 +70,8 @@ WRAPPERS = {
     "py": (frozenset(("-W", "-X")), 0),
     "perl": (frozenset(), 0),
 }
+PS_GUARDED = re.compile(r"\bgit(?:\.exe)?\b.*\b(?:commit|push)\b|\b(?:%s)\b"
+                        % "|".join(sorted(SCANNERS)), re.I | re.S)
 SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh"))
 SHELL_VALUE_OPTS = frozenset(("-o", "+o", "-O", "+O", "--rcfile", "--init-file"))
 RESERVED = frozenset(("!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done",
@@ -479,12 +485,17 @@ def check(raw):
         raise Deny("cannot parse hook input: stdin is not JSON")
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_name"), str):
         raise Deny("cannot parse hook input: expected an object with a tool_name")
-    if payload["tool_name"] != "Bash":
+    if payload["tool_name"] not in ("Bash", "PowerShell"):
         return []
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or "\0" in command:
         raise Deny("cannot parse hook input: tool_input.command is not a string")
+    if payload["tool_name"] == "PowerShell":
+        if PS_GUARDED.search(command):
+            raise Deny("run git commit, git push, and active scanners with the Bash tool, "
+                       "where this hook can check them")
+        return []
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not cwd or "\0" in cwd:
         cwd = None

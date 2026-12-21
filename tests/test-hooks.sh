@@ -120,7 +120,8 @@ make_fixture() {
 }
 
 # payload COMMAND [CWD [KIND]]: write a PreToolUse payload to $T/payload.json.
-# KIND: bash (default); other-tool (tool_name Read, same tool_input);
+# KIND: bash (default); powershell (tool_name PowerShell); other-tool (tool_name
+# Read, same tool_input);
 # no-command (tool_input without command); number-command (command is 42).
 # Values reach python through files, so Git Bash never rewrites them as paths.
 payload() {
@@ -137,6 +138,8 @@ tool_name = "Bash"
 tool_input = {"command": cmd, "description": "test"}
 if kind == "other-tool":
     tool_name = "Read"
+elif kind == "powershell":
+    tool_name = "PowerShell"
 elif kind == "no-command":
     tool_input = {"description": "test"}
 elif kind == "number-command":
@@ -276,6 +279,28 @@ non_bash_tool_allowed() {
   payload "nuclei -u https://example.com" "$T/proj" other-tool
   run_hook
   expect_allow
+}
+
+# ps_case WANT COMMAND: a PowerShell payload. The hook parses only Bash, so a
+# PowerShell commit, push, or scanner must be sent to the Bash tool instead.
+ps_case() {
+  make_fixture
+  payload "$2" "$T/proj" powershell
+  run_hook
+  if [[ "$1" == "allow" ]]; then expect_allow; else expect_deny "Bash tool"; fi
+}
+
+# settings.json must send both shell tools to the hook.
+settings_matches_both_shells() {
+  "$PY" -I -c '
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    entries = json.load(handle)["hooks"]["PreToolUse"]
+for tool in ("Bash", "PowerShell"):
+    if not any(re.fullmatch(e["matcher"], tool) for e in entries
+               if any("pre-bash-guard.sh" in h["command"] for h in e["hooks"])):
+        sys.exit("no PreToolUse matcher sends %s to the guard" % tool)
+' "$REPO/.claude/settings.json" || fail "settings.json matcher"
 }
 
 # fail_closed_raw TEXT: stdin that is not a usable payload is denied.
@@ -457,6 +482,17 @@ run_test "allow: git status" hook_case example allow "git status"
 run_test "allow: bash tests/test-scripts.sh" hook_case example allow "bash tests/test-scripts.sh"
 run_test "allow: ls in a project that copied only .claude/" hook_case hook-only allow "ls"
 run_test "allow: a non-Bash tool, whatever its input" non_bash_tool_allowed
+run_test "settings.json runs the guard for Bash and PowerShell" settings_matches_both_shells
+run_test "powershell allow: git status" ps_case allow "git status"
+run_test "powershell allow: npm test" ps_case allow "npm test"
+run_test "powershell allow: Get-ChildItem" ps_case allow "Get-ChildItem -Recurse src"
+run_test "powershell deny: git commit" ps_case deny "git commit -m x"
+run_test "powershell deny: git.exe push by full path" ps_case deny \
+  '& "C:\Program Files\Git\cmd\git.exe" push origin main'
+run_test "powershell deny: nuclei, even on the staging URL" ps_case deny \
+  "nuclei -u https://staging.example-test.net"
+run_test "powershell deny: zap baseline in docker" ps_case deny \
+  "docker run --rm ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t https://example.com"
 run_test "allow: grep for a scanner command line" hook_case example allow 'grep -rn "nuclei -u https://example.com" docs'
 
 run_test "fail closed: stdin is not JSON" fail_closed_raw "not json"
