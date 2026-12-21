@@ -111,29 +111,37 @@ docs_url() {
   done
 }
 
-tool_version() {
-  local text line
-  text="$(SEMGREP_ENABLE_VERSION_CHECK=0 "$1" --version 2>&1 < /dev/null)" || true
+# tool_state TOOL: set state to installed, broken, or missing, and version to
+# the first line of `TOOL --version`. A binary that is on PATH but fails
+# --version is broken: Docker Desktop leaves such a stub in WSL distros
+# without integration.
+state=""
+version=""
+tool_state() {
+  local text="" line rc=0 esc=$'\033'
+  state=missing
+  version="-"
+  command -v "$1" > /dev/null 2>&1 || return 0
+  text="$(SEMGREP_ENABLE_VERSION_CHECK=0 "$1" --version 2>&1 < /dev/null)" || rc=$?
+  if (( rc == 0 )); then state=installed; else state=broken; fi
   while IFS= read -r line; do
     line="${line%$'\r'}"
-    if [[ -n "${line//[[:space:]]/}" ]]; then printf '%s' "${line:0:40}"; return 0; fi
+    # Drop ANSI color codes and a leading log tag such as "[INF] ".
+    while [[ "$line" =~ ^(.*)"$esc"\[[0-9\;]*m(.*)$ ]]; do line="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"; done
+    line="${line#\[[A-Z][A-Z][A-Z]\] }"
+    if [[ -n "${line//[[:space:]]/}" ]]; then version="${line:0:40}"; return 0; fi
   done <<< "$text"
-  printf '%s' "-"
 }
 
+usable() { tool_state "$1"; [[ "$state" == "installed" ]]; }
+
 print_table() {
-  local row id need purpose status version
+  local row id need purpose
   printf '%-10s %-9s %-40s %s\n' TOOL STATUS VERSION NEEDED_FOR
   for row in "${tools[@]}"; do
     IFS='|' read -r id need purpose <<< "$row"
-    if command -v "$id" > /dev/null 2>&1; then
-      status=installed
-      version="$(tool_version "$id")"
-    else
-      status=missing
-      version="-"
-    fi
-    printf '%-10s %-9s %-40s %s (%s)\n' "$id" "$status" "$version" "$purpose" "$need"
+    tool_state "$id"
+    printf '%-10s %-9s %-40s %s (%s)\n' "$id" "$state" "$version" "$purpose" "$need"
   done
 }
 
@@ -197,18 +205,27 @@ main() {
   printf 'platform: %s\n' "$platform" >&2
   for row in "${tools[@]}"; do
     IFS='|' read -r id _ _ <<< "$row"
-    command -v "$id" > /dev/null 2>&1 && continue
+    usable "$id" && continue
     if [[ "$id" == "docker" ]]; then
-      printf 'docker: install it yourself; see %s\n' "$(docs_url docker)" >&2
+      printf 'docker: install it, or start it and turn on WSL integration; see %s\n' "$(docs_url docker)" >&2
       continue
     fi
     install_tool "$id"
   done
   hash -r
+  # run-scans.sh runs nuclei with -disable-update-check so results only change
+  # when templates are updated here, on purpose.
+  if usable nuclei; then
+    cmd=(nuclei -update-templates)
+    if confirm "nuclei templates"; then
+      printf 'running: %s\n' "${cmd[*]}" >&2
+      "${cmd[@]}" || printf 'warning: nuclei template update failed\n' >&2
+    fi
+  fi
   print_table
   for row in "${tools[@]}"; do
     IFS='|' read -r id need _ <<< "$row"
-    if [[ "$need" == "required" ]] && ! command -v "$id" > /dev/null 2>&1; then missing=1; fi
+    if [[ "$need" == "required" ]] && ! usable "$id"; then missing=1; fi
   done
   exit "$missing"
 }

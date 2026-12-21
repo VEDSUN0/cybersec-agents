@@ -33,9 +33,14 @@ NUCLEI_SEVERITY = {
 }
 ZAP_RISKCODE = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": None}
 
-# semgrep copies matched source into these fields. A matched secret would
+# semgrep copies matched source into these fields (fix is a rewrite of it). A matched secret would
 # land in the report, so they are removed before the report is saved.
-SEMGREP_SECRET_FIELDS = ("lines", "metavars", "dataflow_trace")
+SEMGREP_SECRET_FIELDS = ("lines", "metavars", "dataflow_trace", "fix")
+
+# nuclei and ZAP copy HTTP traffic into these fields. run-scans.sh asks nuclei
+# to omit them; they are dropped here too in case a version ignores the flag.
+NUCLEI_SECRET_FIELDS = ("request", "response", "curl-command", "extracted-results")
+ZAP_SECRET_FIELDS = ("evidence", "otherinfo")
 
 
 class ReportError(Exception):
@@ -86,7 +91,14 @@ def count_trivy(data):
 
 
 def count_nuclei(lines):
-    return [severity(NUCLEI_SEVERITY, (r.get("info") or {}).get("severity")) for r in lines]
+    out = []
+    for record in lines:
+        if not isinstance(record, dict):
+            raise ReportError("expected an object per line")
+        for field in NUCLEI_SECRET_FIELDS:
+            record.pop(field, None)
+        out.append(severity(NUCLEI_SEVERITY, (record.get("info") or {}).get("severity")))
+    return out
 
 
 def count_zap(data):
@@ -95,6 +107,11 @@ def count_zap(data):
     out = []
     for site in as_list(data.get("site")):
         for alert in as_list(site.get("alerts")):
+            for field in ZAP_SECRET_FIELDS:
+                alert.pop(field, None)
+            for instance in as_list(alert.get("instances")):
+                for field in ZAP_SECRET_FIELDS:
+                    instance.pop(field, None)
             out.append(severity(ZAP_RISKCODE, str(alert.get("riskcode"))))
     return out
 

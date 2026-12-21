@@ -51,7 +51,7 @@ These rules apply to every agent and person who edits this repo. A change that b
 
 - Never print, log, or write a secret to a report, a commit, or a terminal.
 - Never write the data types listed in `privacy_invariants` into reports. Redact them and report the location instead.
-- Reports must never contain secret values. Run scanners in redacting mode (`gitleaks --redact`), and strip fields that copy matched source (semgrep `extra.lines`, `extra.metavars`, `extra.dataflow_trace`) before a report is saved to `.security-reports/`.
+- Reports must never contain secret values. Run scanners in redacting mode (`gitleaks --redact`, `nuclei -omit-raw`), and strip fields that copy matched source or HTTP traffic before a report is saved to `.security-reports/`: semgrep `extra.lines`, `extra.metavars`, `extra.dataflow_trace`, `extra.fix`; nuclei `request`, `response`, `curl-command`, `extracted-results`; ZAP `evidence`, `otherinfo`.
 - Keep `.env` files, `security-config.yaml`, and `.security-reports/` out of git.
 
 ## Known-safe entries

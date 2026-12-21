@@ -40,20 +40,25 @@ target="$PWD"
 config=""
 base="HEAD"
 fail_on="HIGH"
+rate_limit=50
 
 work=""
 raw_dir=""
 scan_root=""
 out=""
 copied=0
+summary_done=0
 staging_url=""
 prod_entries=()
 rulesets=()
 cmd=()
 results=()
 
+# A run that stops before summary.json exists leaves no report dir behind:
+# a report is written whole or not at all.
 cleanup() {
   if [[ -n "$raw_dir" ]]; then rm -rf -- "$raw_dir"; fi
+  if [[ -n "$out" ]] && (( summary_done == 0 )); then rm -rf -- "$out"; fi
   if [[ -n "$work" ]]; then rm -rf -- "$work"; fi
 }
 trap cleanup EXIT
@@ -68,6 +73,7 @@ Usage: scripts/run-scans.sh --mode diff|full|staging [options]
   --config FILE     Config file (default: DIR/security-config.yaml).
   --base REF        diff mode: compare the working tree with REF (default: HEAD).
   --fail-on LEVEL   CRITICAL, HIGH, MEDIUM, or LOW (default: HIGH).
+  --rate-limit N    staging mode: nuclei requests per second, 1-1000 (default: 50).
   -h, --help        Show this help.
 
 Exit codes: 0 clean, 1 findings at or above --fail-on or a scanner error,
@@ -80,7 +86,7 @@ usage_error() { printf 'error: %s\n' "$1" >&2; usage >&2; exit 2; }
 parse_args() {
   while (( $# > 0 )); do
     case "$1" in
-      --mode|--target|--config|--base|--fail-on)
+      --mode|--target|--config|--base|--fail-on|--rate-limit)
         (( $# >= 2 )) || usage_error "$1 needs a value"
         case "$1" in
           --mode) mode="$2" ;;
@@ -88,6 +94,7 @@ parse_args() {
           --config) config="$2" ;;
           --base) base="$2" ;;
           --fail-on) fail_on="$2" ;;
+          --rate-limit) rate_limit="$2" ;;
         esac
         shift
         ;;
@@ -98,6 +105,8 @@ parse_args() {
   done
   [[ "$mode" =~ ^(diff|full|staging)$ ]] || usage_error "--mode must be diff, full, or staging"
   [[ "$fail_on" =~ ^(CRITICAL|HIGH|MEDIUM|LOW)$ ]] || usage_error "--fail-on must be CRITICAL, HIGH, MEDIUM, or LOW"
+  [[ "$rate_limit" =~ ^[1-9][0-9]{0,3}$ ]] && (( rate_limit <= 1000 )) \
+    || usage_error "--rate-limit must be a whole number from 1 to 1000"
   [[ "$base" =~ ^[A-Za-z0-9._/~^@{}][A-Za-z0-9._/~^@{}-]*$ ]] || usage_error "--base is not a valid git ref"
   [[ -d "$target" ]] || die "--target is not a directory: $target" 2
   target="$(cd -- "$target" && pwd -P)"
@@ -194,8 +203,11 @@ build_cmd() {
       cmd=(trivy fs --quiet --format json --output "$2"
         --scanners vuln,secret,misconfig --exit-code 0 .) ;;
     nuclei)
+      # -omit-raw keeps HTTP request and response bodies (an exposed .env,
+      # say) out of the report.
       cmd=(nuclei -u "$staging_url" -jsonl -o "$2" -silent
-        -etags dos,fuzz -rate-limit 10 -disable-update-check) ;;
+        -etags dos,fuzz -es info -rate-limit "$rate_limit" -disable-update-check
+        -omit-raw -omit-template) ;;
     zap)
       # Writes zap.json into the mounted raw dir. A localhost target needs
       # host networking (--network host on Linux, host.docker.internal elsewhere).
@@ -226,6 +238,10 @@ run_scanner() {
     record "$id" skipped "not installed" "" 0 0 0 0
     return 0
   fi
+  if [[ "$id" == "zap" ]] && ! docker info > /dev/null 2>&1; then
+    record "$id" skipped "docker is installed but not running or not reachable" "" 0 0 0 0
+    return 0
+  fi
   raw="$raw_dir/$file"
   build_cmd "$id" "$raw"
   # nuclei writes no file when it finds nothing.
@@ -234,6 +250,10 @@ run_scanner() {
   printf 'running %s\n' "$id"
   (cd -- "$scan_root" && "${cmd[@]}") > /dev/null 2> "$out/$id.stderr.log" || rc=$?
   if [[ " $ok_exits " != *" $rc "* ]]; then
+    if [[ "$id" == "nuclei" ]] && grep -q 'no templates' "$out/$id.stderr.log"; then
+      record "$id" error "no nuclei templates; run scripts/install-scanners.sh" "" 0 0 0 0
+      return 0
+    fi
     record "$id" error "exit code $rc (see $id.stderr.log)" "" 0 0 0 0
     return 0
   fi
@@ -283,6 +303,7 @@ main() {
   rc="$("$PYTHON" -I "$lib_dir/summarize.py" summary "$out/summary.json" \
     "$mode" "$started_at" "$fail_on" ${results[@]+"${results[@]}"})"
   [[ "$rc" =~ ^[01]$ ]] || die "summarize.py returned no exit code"
+  summary_done=1
   print_results
   printf 'summary: %s\n' "$out/summary.json"
   exit "$rc"

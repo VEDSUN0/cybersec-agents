@@ -34,12 +34,32 @@ dir_has_fake_tool() {
   return 1
 }
 
+# mirror_without_fake_tools DIR N: link every entry of DIR except the fake
+# tools into a new dir. On Linux, apt puts pipx, go, npm, and docker in
+# /usr/bin next to bash, so dropping the whole dir is not an option.
+mirror_without_fake_tools() {
+  local mirror="$SUITE_TMP/path/$2" entry name tool skip
+  mkdir -p -- "$mirror"
+  for entry in "$1"/*; do
+    name="${entry##*/}"
+    skip=0
+    for tool in "${FAKE_TOOLS[@]}"; do
+      case "$name" in "$tool"|"$tool".exe|"$tool".cmd|"$tool".bat) skip=1 ;; esac
+    done
+    (( skip == 0 )) && ln -s -- "$entry" "$mirror/$name"
+  done
+  printf '%s' "$mirror"
+}
+
 build_base_path() {
-  local dir dirs=() out=""
+  local dir dirs=() out="" n=0
   IFS=':' read -r -a dirs <<< "$PATH"
   for dir in "${dirs[@]}"; do
     [[ -n "$dir" && -d "$dir" ]] || continue
-    dir_has_fake_tool "$dir" && continue
+    if dir_has_fake_tool "$dir"; then
+      n=$((n + 1))
+      dir="$(mirror_without_fake_tools "$dir" "$n")"
+    fi
     out+="${out:+:}$dir"
   done
   printf '%s' "$out"
@@ -79,6 +99,7 @@ done
 if [[ -n "$out" && -f "$STUB_DIR/$name.fixture" ]]; then
   cp -- "$STUB_DIR/$name.fixture" "$out"
 fi
+while [[ -f "$STUB_DIR/$name.hold" ]]; do sleep 0.1; done
 code=0
 if [[ -f "$STUB_DIR/$name.exit" ]]; then code="$(< "$STUB_DIR/$name.exit")"; fi
 exit "$code"
@@ -213,7 +234,7 @@ staging_allowed_runs_nuclei() {
   stub nuclei
   run bash "$RUN_SCANS" --mode staging --target "$T/proj"
   expect_rc 0
-  grep -qxE '^nuclei -u https://staging\.example\.com -jsonl -o [^ ]+/nuclei\.jsonl -silent -etags dos,fuzz -rate-limit 10 -disable-update-check$' "$T/calls.log" \
+  grep -qxE '^nuclei -u https://staging\.example\.com -jsonl -o [^ ]+/nuclei\.jsonl -silent -etags dos,fuzz -es info -rate-limit 50 -disable-update-check -omit-raw -omit-template$' "$T/calls.log" \
     || fail "nuclei call: $(< "$T/calls.log")"
   expect_json "$(report_dir)/summary.json" scanners.nuclei.status passed
   expect_json "$(report_dir)/summary.json" scanners.zap.status skipped
@@ -263,6 +284,74 @@ EOF
   expect_rc 2
   expect_no_calls
   [[ ! -e "$T/proj/.security-reports" ]] || fail ".security-reports was created"
+}
+
+staging_zap_skipped_when_docker_down() {
+  mkdir -- "$T/proj"
+  write_config "$T/proj/security-config.yaml" "https://staging.example.com" '["example.com"]'
+  stub nuclei
+  stub docker "" 1
+  run bash "$RUN_SCANS" --mode staging --target "$T/proj"
+  expect_rc 0
+  expect_json "$(report_dir)/summary.json" scanners.zap.status skipped
+  expect_json "$(report_dir)/summary.json" scanners.zap.reason "docker is installed but not running or not reachable"
+  ! grep -q '^docker run' "$T/calls.log" || fail "docker run was called: $(< "$T/calls.log")"
+}
+
+staging_rate_limit_reaches_nuclei() {
+  mkdir -- "$T/proj"
+  write_config "$T/proj/security-config.yaml" "https://staging.example.com" '["example.com"]'
+  stub nuclei
+  run bash "$RUN_SCANS" --mode staging --target "$T/proj" --rate-limit 7
+  expect_rc 0
+  grep -qE -- ' -rate-limit 7 ' "$T/calls.log" || fail "nuclei call: $(< "$T/calls.log")"
+}
+
+# nuclei copies the HTTP exchange into its report; an exposed .env would put
+# its secrets there. Seen with real nuclei 3.11.1 on an exposed .env file.
+staging_nuclei_report_redacted() {
+  mkdir -- "$T/proj"
+  write_config "$T/proj/security-config.yaml" "https://staging.example.com" '["example.com"]'
+  local secret="FAKE-ENV-SECRET-41c2"
+  stub nuclei '{"template-id": "generic-env", "info": {"severity": "high"}, "matched-at": "https://staging.example.com/.env", "request": "GET /.env", "response": "HTTP/1.1 200 OK\r\n\r\nDB_PASSWORD='"$secret"'", "curl-command": "curl '"$secret"'", "extracted-results": ["'"$secret"'"]}'
+  run bash "$RUN_SCANS" --mode staging --target "$T/proj"
+  expect_rc 1
+  expect_json "$(report_dir)/summary.json" scanners.nuclei.counts.HIGH 1
+  expect_json "$(report_dir)/nuclei.jsonl" template-id generic-env
+  ! grep -rqF -- "$secret" "$T/proj/.security-reports" || fail "secret value found in reports"
+}
+
+# ZAP alert instances carry response evidence. Checked through summarize.py,
+# since the ZAP container cannot be stubbed through docker's argv.
+zap_report_redacted() {
+  local secret="FAKE-ZAP-SECRET-9d01"
+  printf '%s\n' '{"site": [{"alerts": [{"riskcode": "3", "otherinfo": "'"$secret"'", "instances": [{"uri": "https://staging.example.com/", "evidence": "'"$secret"'", "otherinfo": "'"$secret"'"}]}]}]}' > "$T/raw.json"
+  run "$PY" -I "$REPO/scripts/lib/summarize.py" import zap "$T/raw.json" "$T/zap.json"
+  expect_rc 0
+  [[ "$(< "$T/out")" == "0 1 0 0" ]] || fail "counts: $(< "$T/out")"
+  expect_json "$T/zap.json" site.0.alerts.0.instances.0.uri "https://staging.example.com/"
+  ! grep -qF -- "$secret" "$T/zap.json" || fail "secret value found in zap.json"
+}
+
+# A run stopped before summary.json exists must not leave a partial report.
+interrupted_run_leaves_no_report() {
+  make_repo
+  stub gitleaks '[]'
+  : > "$T/bin/gitleaks.hold"
+  bash "$RUN_SCANS" --mode diff --target "$T/proj" > "$T/out" 2> "$T/err" &
+  local pid=$! i
+  for (( i = 0; i < 200; i++ )); do
+    if grep -q '^gitleaks ' "$T/calls.log" 2> /dev/null; then break; fi
+    sleep 0.1
+  done
+  grep -q '^gitleaks ' "$T/calls.log" || fail "gitleaks never started"
+  [[ -n "$(ls -A -- "$T/proj/.security-reports")" ]] || fail "no report dir while running"
+  kill -TERM "$pid"
+  wait "$pid" || true
+  rm -f -- "$T/bin/gitleaks.hold"
+  sleep 0.3
+  [[ -z "$(ls -A -- "$T/proj/.security-reports")" ]] \
+    || fail "partial report left: $(ls -A -- "$T/proj/.security-reports")"
 }
 
 # --- setup.sh ---------------------------------------------------------------
@@ -325,7 +414,7 @@ diff_findings() {
 diff_semgrep_redacted() {
   make_repo
   local secret="FAKE-SECRET-7f3a9c"
-  stub semgrep '{"results": [{"check_id": "hardcoded-key", "path": "b.txt", "extra": {"severity": "WARNING", "message": "hardcoded key", "lines": "key = \"'"$secret"'\"", "metavars": {"$KEY": {"abstract_content": "'"$secret"'"}}}}], "errors": []}'
+  stub semgrep '{"results": [{"check_id": "hardcoded-key", "path": "b.txt", "extra": {"severity": "WARNING", "message": "hardcoded key", "lines": "key = \"'"$secret"'\"", "metavars": {"$KEY": {"abstract_content": "'"$secret"'"}}, "fix": "key = \"'"$secret"'\""}}], "errors": []}'
   run bash "$RUN_SCANS" --mode diff --target "$T/proj"
   expect_rc 0
   local dir
@@ -453,6 +542,32 @@ install_yes_uses_package_manager() {
   ! grep -q docker "$T/calls.log" || fail "docker must never be installed"
 }
 
+# A tool on PATH whose --version fails (Docker Desktop's WSL stub) is broken.
+install_check_broken_tool() {
+  mkdir -- "$T/proj"
+  stub docker "" 1
+  run bash "$INSTALL" --check --target "$T/proj"
+  expect_rc 0
+  grep -qE '^docker +broken ' "$T/out" || fail "docker row: $(grep '^docker' "$T/out")"
+}
+
+install_yes_updates_nuclei_templates() {
+  mkdir -- "$T/proj"
+  stub_managers
+  stub nuclei
+  run bash "$INSTALL" --yes --target "$T/proj"
+  grep -qx 'nuclei -update-templates' "$T/calls.log" || fail "calls: $(< "$T/calls.log")"
+}
+
+install_no_tty_skips_nuclei_templates() {
+  mkdir -- "$T/proj"
+  stub_managers
+  stub nuclei
+  RC=0
+  bash "$INSTALL" --target "$T/proj" < /dev/null > "$T/out" 2> "$T/err" || RC=$?
+  ! grep -q 'update-templates' "$T/calls.log" || fail "templates updated without consent"
+}
+
 # --- repo hygiene -----------------------------------------------------------
 
 shell_files() { find "$REPO" -name .git -prune -o -type f -name '*.sh' -print; }
@@ -511,6 +626,11 @@ run_test "staging allows http://localhost:3000" staging_allowed_no_tools "http:/
 run_test "staging reads the example config and allows its staging URL" example_config "https://staging.example-test.net" 0
 run_test "staging blocks a host under the example config's wildcard entry" example_config "https://a.internal.example.com" 2
 run_test "staging rejects a config with a list item under a non-list key" staging_orphan_list_item
+run_test "staging skips zap when docker cannot reach a daemon" staging_zap_skipped_when_docker_down
+run_test "staging passes --rate-limit to nuclei" staging_rate_limit_reaches_nuclei
+run_test "staging drops HTTP request and response bodies from nuclei.jsonl" staging_nuclei_report_redacted
+run_test "zap reports drop alert evidence and otherinfo" zap_report_redacted
+run_test "a run stopped by SIGTERM leaves no partial report" interrupted_run_leaves_no_report
 
 run_test "setup accepts staging.example.com when production is example.com" setup_answers \
   '\nexample.com\nhttps://staging.example.com\n\n\n\n\n\n\n\n' \
@@ -534,6 +654,9 @@ run_test "run-scans without --mode exits 2" usage_error
 run_test "run-scans rejects an unknown flag" usage_error --mode full --bogus
 run_test "run-scans rejects an unknown --fail-on level" usage_error --mode full --fail-on SEVERE
 run_test "run-scans rejects a --base that looks like an option" usage_error --mode diff --base --output=x
+run_test "run-scans rejects --rate-limit 0" usage_error --mode staging --rate-limit 0
+run_test "run-scans rejects --rate-limit 1001" usage_error --mode staging --rate-limit 1001
+run_test "run-scans rejects a non-numeric --rate-limit" usage_error --mode staging --rate-limit 5x
 
 run_test "install --check without config lists required tools only and changes nothing" install_check none no
 run_test "install --check lists LLM tools when ai_llm is true" install_check true yes
@@ -541,6 +664,9 @@ run_test "install --check hides LLM tools when ai_llm is false" install_check fa
 run_test "install --check reads the example config" install_check_example_config
 run_test "install without a terminal or --yes installs nothing" install_no_tty_installs_nothing
 run_test "install --yes uses a package manager and never installs docker" install_yes_uses_package_manager
+run_test "install --check marks a tool whose --version fails as broken" install_check_broken_tool
+run_test "install --yes updates nuclei templates" install_yes_updates_nuclei_templates
+run_test "install without a terminal or --yes leaves nuclei templates alone" install_no_tty_skips_nuclei_templates
 
 run_test "bash -n passes on every .sh file" all_scripts_parse
 run_test "no eval, backticks, or CRLF in .sh files" no_eval_backticks_or_crlf
