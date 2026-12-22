@@ -58,7 +58,7 @@ results=()
 
 # A run that stops before summary.json exists leaves no report dir behind:
 # a report is written whole or not at all.
-# shellcheck disable=SC2317  # run by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # run by the EXIT trap
 cleanup() {
   if [[ -n "$raw_dir" ]]; then rm -rf -- "$raw_dir"; fi
   if [[ -n "$out" ]] && (( summary_done == 0 )); then rm -rf -- "$out"; fi

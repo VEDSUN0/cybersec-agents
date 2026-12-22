@@ -26,7 +26,7 @@ staging_host=""
 prod=()
 records=()
 
-# shellcheck disable=SC2317  # run by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # run by the EXIT trap
 on_exit() {
   local rc=$?
   if [[ -n "$tmp" ]]; then rm -rf -- "$tmp" 2> /dev/null || true; fi
