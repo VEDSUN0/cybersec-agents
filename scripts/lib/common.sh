@@ -19,6 +19,7 @@ parsed_host=""
 cfg_kind=""
 cfg_value=""
 cfg_items=()
+prod_entries=()
 PYTHON=""
 
 # die MESSAGE [EXIT_CODE]
@@ -239,9 +240,25 @@ config_list() {
   [[ "$cfg_kind" == "list" ]] || die "expected a list: $1: $2.$3" 2
 }
 
-# probe_python: set PYTHON to the first interpreter that can import json, or
-# return 1. Probes run, not just lookups: on Windows "python3" can be a Store stub.
-probe_python() {
+# load_staging_config FILE: set prod_entries, parsed_url, and parsed_host, or stop
+# with exit 2 when active tests may not run.
+load_staging_config() {
+  local entry
+  prod_entries=()
+  config_list "$1" project production_domains
+  for entry in ${cfg_items[@]+"${cfg_items[@]}"}; do
+    entry="$(normalize_host "$entry")"
+    valid_prod_entry "$entry" || die "staging guard: $lib_reason" 2
+    prod_entries+=("$entry")
+  done
+  config_scalar "$1" project staging_url
+  staging_guard "$cfg_value" ${prod_entries[@]+"${prod_entries[@]}"} \
+    || die "staging guard: $lib_reason" 2
+}
+
+# find_python: set PYTHON to the first interpreter that can import json, or stop.
+# Probes run, not just lookups: on Windows "python3" can be a Store stub.
+find_python() {
   local cand
   for cand in python3 python; do
     if command -v "$cand" > /dev/null 2>&1 && "$cand" -I -c 'import json' > /dev/null 2>&1; then
@@ -249,8 +266,5 @@ probe_python() {
       return 0
     fi
   done
-  return 1
+  die "no working python3 or python found on PATH" 2
 }
-
-# find_python: like probe_python, but stop the script when there is none.
-find_python() { probe_python || die "no working python3 or python found on PATH" 2; }

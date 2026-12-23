@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Claude Code PreToolUse hook for the Bash and PowerShell tools. Reads the hook JSON on
-# stdin and denies
+# Claude Code PreToolUse hook for the Bash, Monitor, and PowerShell tools. Reads the hook
+# JSON on stdin and denies
 #   - git commit / git push that would ship a blocked file name or a secret,
 #   - an active scanner aimed at a host that project.production_domains blocks, or at
 #     any host other than the project.staging_url host, and
 #   - any PowerShell command that mentions git commit, git push, or a scanner, since only
-#     Bash commands are parsed; those must go through the Bash tool.
+#     Bash syntax is parsed; those must go through the Bash tool.
 # The production rule comes from scripts/lib/common.sh (prod_match); it is not reimplemented here.
 #
 # Allow: exit 0, empty stdout. Deny: exit 0, one PreToolUse deny JSON object on stdout.
@@ -22,6 +22,7 @@ PY=""
 tmp=""
 scanner=""
 guard_loaded=0
+created=0
 staging_host=""
 prod=()
 records=()
@@ -38,7 +39,8 @@ on_exit() {
 trap on_exit EXIT
 
 # Turns the hook JSON (stdin) into NUL-separated records: kind, value, ..., "end".
-#   deny REASON | commit DIR | push DIR | untracked DIR | scan SCANNER | host HOST
+#   deny REASON | commit DIR | push DIR | untracked DIR | created "" | text COMMAND
+#   scan SCANNER | host HOST | urlhost HOST
 # The Python programs are single-quoted bash strings, so they never contain a single
 # quote (SQ stands in) or a backquote (BQ stands in; the repo lint rejects backquotes).
 # shellcheck disable=SC2016  # the $ signs are Python text, not bash expansions
@@ -54,11 +56,18 @@ SCANNERS = frozenset((
     "sqlmap", "nikto", "ffuf", "gobuster",
 ))
 WRAPPERS = {
-    "sudo": (frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T")), 0),
+    "sudo": (frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T", "-R",
+                        "--user", "--group", "--host", "--prompt", "--close-from", "--chdir",
+                        "--role", "--type", "--other-user", "--command-timeout",
+                        "--chroot")), 0),
+    "doas": (frozenset(("-u", "-C")), 0),
     "env": (frozenset(("-u", "--unset", "-C", "--chdir")), 0),
     "time": (frozenset(("-f", "--format", "-o", "--output")), 0),
     "timeout": (frozenset(("-s", "--signal", "-k", "--kill-after")), 1),
     "nohup": (frozenset(), 0),
+    "setsid": (frozenset(), 0),
+    "stdbuf": (frozenset(("-i", "-o", "-e", "--input", "--output", "--error")), 0),
+    "ionice": (frozenset(("-c", "-n", "--class", "--classdata")), 0),
     "nice": (frozenset(("-n", "--adjustment")), 0),
     "exec": (frozenset(("-a",)), 0),
     "xargs": (frozenset(("-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n",
@@ -70,6 +79,8 @@ WRAPPERS = {
     "py": (frozenset(("-W", "-X")), 0),
     "perl": (frozenset(), 0),
 }
+# Wrapper options that run the command in another directory.
+CHDIR_OPTS = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir"), "wsl": ("--cd",)}
 PS_GUARDED = re.compile(r"\bgit(?:\.exe)?\b.*\b(?:commit|push)\b|\b(?:%s)\b"
                         % "|".join(sorted(SCANNERS)), re.I | re.S)
 SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh"))
@@ -81,6 +92,14 @@ CONTAINER_RUN = frozenset(("run", "exec"))
 TARGET_FILE_FLAGS = frozenset(("-l", "-list", "--list", "-iL", "-m", "-r", "-config",
                                "--config", "-request"))
 SCANNER_FILE_FLAGS = {"sqlmap": frozenset(("-c", "-g"))}
+# The option that names the target, so its value is a host even without a scheme.
+TARGET_FLAGS = {
+    "nuclei": ("-u", "-target", "--target"), "sqlmap": ("-u", "--url"),
+    "nikto": ("-h", "-host", "--host"), "ffuf": ("-u",), "gobuster": ("-u", "--url"),
+    "zap-baseline": ("-t",), "zap-full-scan": ("-t",), "zap-api-scan": ("-t",),
+    "zap": ("-quickurl",), "zaproxy": ("-quickurl",),
+}
+GIT_ENV_RE = re.compile(r"^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)=")
 GIT_VALUE_OPTS = frozenset(("-c", "--namespace", "--config-env", "--super-prefix"))
 GIT_REPO_OPTS = ("--git-dir", "--work-tree")
 STRIP_EXTS = frozenset(("exe", "py", "sh", "pl", "bat"))
@@ -104,6 +123,7 @@ class Ctx:
         self.records = []
         self.added = set()
         self.forced = False
+        self.git_env = False
 
 
 def base(word):
@@ -206,10 +226,19 @@ def walk(s, i, nested):
             out.append(SUB)
             i = j + 1
             continue
+        if not quote and s.startswith("$" + SQ, i):
+            j = i + 2
+            while j < n and s[j] != SQ:
+                j += 2 if s[j] == "\\" else 1
+            if j >= n:
+                raise Deny("cannot parse command: unbalanced quote or parenthesis")
+            body = s[i + 2:j]
+            out.append(SUB if "\\" in body else SQ + body + SQ)
+            i = j + 1
+            continue
         if s.startswith("$(", i) or (not quote and c in "<>" and s.startswith("(", i + 1)):
             end = walk(s, i + 2, True)[3]
-            if not s.startswith("$((", i):
-                inners.append(s[i + 2:end])
+            inners.append(s[i + 2:end])
             out.append(SUB)
             i = end + 1
             continue
@@ -282,6 +311,7 @@ def run_tokens(tokens, bodies, cwd, depth, tainted, ctx):
         i += 1
         if not tok or not set(tok) <= PUNCT:
             argv.append(tok)
+            ctx.git_env = ctx.git_env or bool(GIT_ENV_RE.match(tok))
             continue
         if "<" in tok or ">" in tok:
             target = tokens[i] if i < len(tokens) else ""
@@ -346,7 +376,7 @@ def shell_args(argv, cwd, stdin_other, body, depth, tainted, ctx):
 
 
 def simple(argv, cwd, piped, redir, body, depth, tainted, ctx):
-    xargs = False
+    xargs, here = False, cwd
     while True:
         k = 0
         while k < len(argv) and (argv[k] in RESERVED or ASSIGN_RE.match(argv[k])):
@@ -356,7 +386,7 @@ def simple(argv, cwd, piped, redir, body, depth, tainted, ctx):
             return cwd
         name = base(argv[0])
         if name in SHELLS:
-            argv = shell_args(argv, cwd, piped or redir, body, depth, tainted or xargs, ctx)
+            argv = shell_args(argv, here, piped or redir, body, depth, tainted or xargs, ctx)
             if argv is None:
                 return cwd
             continue
@@ -366,7 +396,14 @@ def simple(argv, cwd, piped, redir, body, depth, tainted, ctx):
         if spec is None:
             break
         xargs = xargs or name == "xargs"
-        argv = skip_wrapper(argv, *spec)
+        rest = skip_wrapper(argv, *spec)
+        opts = argv[1:len(argv) - len(rest)]
+        if name == "env" and any(re.match(r"^-[A-Za-z0]*S|^--split-string", a) for a in opts):
+            raise Deny("cannot parse command: env -S hides the command it runs")
+        moves = CHDIR_OPTS.get(name, ())
+        if any(a[:2] in moves or a.split("=", 1)[0] in moves for a in opts):
+            here = None
+        argv = rest
     if name in ("cd", "pushd"):
         ops = [a for a in argv[1:] if a == "-" or not a.startswith("-")]
         return join(cwd, ops[0] if ops else "~")
@@ -376,16 +413,16 @@ def simple(argv, cwd, piped, redir, body, depth, tainted, ctx):
         parse_line(" ".join(argv[1:]), cwd, depth + 1, tainted or xargs, ctx)
         return cwd
     if name == "git":
-        git(argv, cwd, ctx)
+        git(argv, here, ctx)
         return cwd
     stdin = piped or redir or body is not None or xargs or tainted
     if name in CONTAINER_RUNNERS:
         container(argv, stdin, ctx)
     elif name in SCANNERS:
         scan(name, argv[1:], (), stdin, ctx)
-    elif ("$" in argv[0] or BQ in argv[0]) and any("://" in a for a in argv[1:]):
-        raise Deny("a command whose program name uses shell expansion has a URL argument, "
-                   "so its target cannot be checked")
+    elif "$" in argv[0] and any("://" in a or a in ("commit", "push") for a in argv[1:]):
+        raise Deny("a command whose program name uses shell expansion has a URL, commit, or "
+                   "push argument, so it cannot be checked")
     return cwd
 
 
@@ -410,8 +447,10 @@ def git(argv, cwd, ctx):
         if any(a == "--force" or re.match(r"^-[A-Za-z]*f", a) for a in argv[i + 1:]):
             ctx.forced = True
         ctx.added.add(d)
+    elif sub in ("init", "clone"):
+        ctx.records.append(("created", ""))
     elif sub in ("commit", "push"):
-        if d is None:
+        if d is None or ctx.git_env:
             raise Deny("cannot tell which directory git %s runs in, so it cannot be "
                        "checked for secrets" % sub)
         if sub == "commit" and ctx.forced:
@@ -465,16 +504,22 @@ def scan(name, args, pre, stdin, ctx):
     hosts, urls = [], []
     for tok in pre:
         hosts += [h for h in (piece_host(p, name, False) for p in values(tok)) if h]
-    for tok in args:
+    for k, tok in enumerate(args):
         if "$" in tok or BQ in tok:
             raise Deny("%s has an argument that uses shell expansion, so its target cannot "
                        "be checked" % name)
-        flag = tok.split("=", 1)[0]
+        flag, eq, value = tok.partition("=")
         if flag in file_flags:
             raise Deny("%s reads targets from a file (%s), so they cannot be checked"
                        % (name, flag))
         hosts += [h for h in (piece_host(p, name, True) for p in values(tok)) if h]
         urls += [h for h in (piece_host(p, name, True) for p in values(tok) if "://" in p) if h]
+        if flag in TARGET_FLAGS.get(name, ()) and (eq or k + 1 < len(args)):
+            for p in (value if eq else args[k + 1]).split(","):
+                host = piece_host(p, name, True)
+                if not host:
+                    raise Deny("%s has a target whose host cannot be checked" % name)
+                urls.append(host)
     ctx.records.append(("scan", name))
     ctx.records.extend(("host", h) for h in dict.fromkeys(hosts))
     ctx.records.extend(("urlhost", h) for h in dict.fromkeys(urls))
@@ -487,9 +532,12 @@ def check(raw):
         raise Deny("cannot parse hook input: stdin is not JSON")
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_name"), str):
         raise Deny("cannot parse hook input: expected an object with a tool_name")
-    if payload["tool_name"] not in ("Bash", "PowerShell"):
+    if payload["tool_name"] not in ("Bash", "Monitor", "PowerShell"):
         return []
     tool_input = payload.get("tool_input")
+    if payload["tool_name"] == "Monitor" and isinstance(tool_input, dict) \
+            and "command" not in tool_input:
+        return []  # it watches a websocket and runs nothing
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or "\0" in command:
         raise Deny("cannot parse hook input: tool_input.command is not a string")
@@ -503,6 +551,9 @@ def check(raw):
         cwd = None
     ctx = Ctx()
     parse_line(command, cwd, 0, False, ctx)
+    # A file the command itself writes, or the commit message, is in no diff yet.
+    if any(rec[0] == "commit" for rec in ctx.records):
+        ctx.records.append(("text", command))
     return ctx.records
 
 
@@ -523,10 +574,12 @@ main()
 # Secret scanner. argv[1] picks the input on stdin:
 #   diff   unified diff: check added lines
 #   files  NUL-separated paths relative to the cwd: check whole files
+#   text   the command being run
 #   leaks  gitleaks JSON report: report its first finding
 # Prints "rule<TAB>location" for the first hit, or nothing. Never prints a matched value.
 SCAN='
 import json
+import os
 import re
 import sys
 
@@ -540,42 +593,58 @@ RULES = tuple((name, re.compile(pattern)) for name, pattern in (
     ("stripe-key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
     ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
 ))
-MAX_FILE = 1 << 20
+# Every match holds one of these. Looking for them first keeps a large commit well
+# inside the hook timeout, after which Claude Code would let the command run.
+HINTS = (b"AKIA", b"ASIA", b"PRIVATE KEY-----", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_",
+         b"github_pat_", b"xox", b"sk-", b"k_live_", b"k_test_", b"AIza")
+CHUNK, OVERLAP = 1 << 20, 4096
 
 
-def rule_for(text):
+def rule_for(raw):
+    # Without its NUL bytes, UTF-16 text reads as ASCII.
+    raw = raw.replace(b"\0", b"")
+    if not any(hint in raw for hint in HINTS):
+        return None
+    text = raw.decode("utf-8", "replace")
     for name, rx in RULES:
         if rx.search(text):
             return name
     return None
 
 
-def scan_diff(text):
-    path, in_hunk = "?", False
-    for line in text.split("\n"):
-        if line.startswith("diff --git "):
-            path, in_hunk = line.rsplit(" b/", 1)[-1], False
-        elif not in_hunk and line.startswith("+++ "):
-            path = line[4:][2:] if line.startswith("+++ b/") else line[4:]
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and line.startswith("+"):
-            rule = rule_for(line[1:])
+def scan_diff(raw):
+    path, columns = b"?", 0
+    for line in raw.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            path, columns = line.rsplit(b" b/", 1)[-1], 0
+        elif line.startswith(b"diff --cc "):
+            path, columns = line[10:], 0
+        elif not columns and line.startswith(b"+++ "):
+            path = line[6:] if line.startswith(b"+++ b/") else line[4:]
+        elif line.startswith(b"@@"):
+            # One column per parent: "@@" is a normal diff, "@@@" a two-parent merge.
+            columns = len(line) - len(line.lstrip(b"@")) - 1
+        elif columns and line.startswith(b"+" * columns):
+            rule = rule_for(line[columns:])
             if rule:
-                return rule, path
+                return rule, path.decode("utf-8", "replace")
     return None
 
 
 def scan_files(raw):
-    for name in (n.decode("utf-8", "surrogateescape") for n in raw.split(b"\0") if n):
+    for name in (os.fsdecode(n) for n in raw.split(b"\0") if n):
+        if os.path.islink(name):
+            continue  # git stores the link, not what it points at
         try:
             with open(name, "rb") as fh:
-                data = fh.read(MAX_FILE)
+                tail = b""
+                for chunk in iter(lambda: fh.read(CHUNK), b""):
+                    rule = rule_for(tail + chunk)
+                    if rule:
+                        return rule, name
+                    tail = chunk[-OVERLAP:]
         except OSError:
             continue
-        rule = rule_for(data.decode("utf-8", "replace"))
-        if rule:
-            return rule, name
     return None
 
 
@@ -594,9 +663,12 @@ def main():
     raw = sys.stdin.buffer.read()
     mode = sys.argv[1]
     if mode == "diff":
-        hit = scan_diff(raw.decode("utf-8", "replace"))
+        hit = scan_diff(raw)
     elif mode == "files":
         hit = scan_files(raw)
+    elif mode == "text":
+        rule = rule_for(raw)
+        hit = (rule, "the command itself") if rule else None
     elif mode == "leaks":
         hit = scan_leaks(raw)
     else:
@@ -696,28 +768,31 @@ check_git() {
   [[ -d "$dir" ]] || deny "$label runs in a directory that does not exist, so it cannot be checked"
   if ! inside="$(git -C "$dir" rev-parse --is-inside-work-tree 2> /dev/null)" \
     || [[ "$inside" != "true" ]]; then
+    (( created == 0 )) \
+      || deny "$label runs in a repo this command creates, so it cannot be checked; run git init or git clone first"
     return 0
   fi
-  # ls-files lists only what is under its directory, but git add in a
-  # subdirectory can stage files anywhere in the repo.
-  if [[ "$kind" == "untracked" ]]; then
-    dir="$(git -C "$dir" rev-parse --show-toplevel 2> /dev/null)" \
-      || deny "git failed while checking $label for secrets, so it is blocked"
-  fi
+  # git commit and git add reach files outside a subdirectory they run in, but
+  # ls-files, and diff with diff.relative set, list only what is under it.
+  dir="$(git -C "$dir" rev-parse --show-toplevel 2> /dev/null)" \
+    || deny "git failed while checking $label for secrets, so it is blocked"
   ensure_tmp
   : > "$tmp/names"
   : > "$tmp/diff"
+  # --text and --no-textconv: a .gitattributes line must not hide a file.
+  # --cc: a merge commit has its own changes, which git log leaves out.
+  local patch=(--no-color --no-ext-diff --no-textconv --text -U0)
   case "$kind" in
     commit)
-      git_to "$tmp/names" "$dir" "$label" diff --cached --name-only -z --diff-filter=ACMR
-      git_to "$tmp/names" "$dir" "$label" diff --name-only -z --diff-filter=ACMR
-      git_to "$tmp/diff" "$dir" "$label" diff --cached --no-color --no-ext-diff -U0
-      git_to "$tmp/diff" "$dir" "$label" diff --no-color --no-ext-diff -U0
+      git_to "$tmp/names" "$dir" "$label" diff --cached --name-only -z --diff-filter=ACMRT
+      git_to "$tmp/names" "$dir" "$label" diff --name-only -z --diff-filter=ACMRT
+      git_to "$tmp/diff" "$dir" "$label" diff --cached "${patch[@]}"
+      git_to "$tmp/diff" "$dir" "$label" diff "${patch[@]}"
       ;;
     push)
-      git_to "$tmp/names" "$dir" "$label" log --name-only -z --format= --diff-filter=ACMR \
+      git_to "$tmp/names" "$dir" "$label" log --cc --name-only -z --format= --diff-filter=ACMRT \
         HEAD --branches --tags --not --remotes
-      git_to "$tmp/diff" "$dir" "$label" log -p --format= --no-color --no-ext-diff -U0 \
+      git_to "$tmp/diff" "$dir" "$label" log --cc -p --format= "${patch[@]}" \
         HEAD --branches --tags --not --remotes
       ;;
     untracked)
@@ -756,21 +831,20 @@ run_gitleaks() {
   report_hit "$label" "$hit"
 }
 
-# read_guard_config CONFIG: the same checks as scripts/staging-guard.sh.
-# Runs in a subshell, so die only ends the subshell. Prints one production entry per line.
-# shellcheck disable=SC2154  # cfg_items, cfg_value, and lib_reason are set by common.sh
+# check_text COMMAND: no secret in the text of a command that commits.
+check_text() {
+  local hit
+  hit="$("$PY" -I -c "$SCAN" text <<< "$1")" \
+    || deny "the secret scan failed while checking the command, so it is blocked"
+  report_hit "git commit" "$hit"
+}
+
+# read_guard_config CONFIG: print the staging host, then one production entry per line.
+# Runs in a subshell, so die only ends the subshell.
+# shellcheck disable=SC2154  # parsed_host and prod_entries are set by common.sh
 read_guard_config() {
-  local entry entries=()
-  config_list "$1" project production_domains
-  for entry in ${cfg_items[@]+"${cfg_items[@]}"}; do
-    entry="$(normalize_host "$entry")"
-    valid_prod_entry "$entry" || die "staging guard: $lib_reason" 2
-    entries+=("$entry")
-  done
-  config_scalar "$1" project staging_url
-  staging_guard "$cfg_value" ${entries[@]+"${entries[@]}"} || die "staging guard: $lib_reason" 2
-  printf '%s\n' "$parsed_host"
-  if (( ${#entries[@]} > 0 )); then printf '%s\n' "${entries[@]}"; fi
+  load_staging_config "$1"
+  printf '%s\n' "$parsed_host" ${prod_entries[@]+"${prod_entries[@]}"}
 }
 
 load_guard() {
@@ -835,6 +909,8 @@ while (( i < last )); do
   case "$kind" in
     deny) deny "$value" ;;
     commit|push|untracked) check_git "$kind" "$value" ;;
+    created) created=1 ;;
+    text) check_text "$value" ;;
     scan) scanner="$value"; load_guard ;;
     host) check_host "$value" ;;
     urlhost) check_url_host "$value" ;;

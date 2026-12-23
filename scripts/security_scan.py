@@ -10,7 +10,8 @@ used, and nothing from the project is executed.
   history  lines added by every commit on every branch and tag (secrets only)
 
 Prints one line per finding and never prints a secret's value. Exit 0: nothing
-at HIGH or above. 1: a HIGH or CRITICAL finding. 2: the scan could not run.
+at HIGH or above. 1: a HIGH or CRITICAL finding. 2: the scan could not run, or
+could not read a Firebase file, so what it printed is incomplete.
 """
 
 import argparse
@@ -26,7 +27,8 @@ import firebase_check  # noqa: E402
 
 LEVELS = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 MAX_FILE = 2 << 20
-MAX_LINE = 20000
+# A long line is searched in overlapping pieces, to bound the time a regex takes.
+PIECE, OVERLAP = 20000, 1000
 BLOCKED_NAME = re.compile(r"^(?:\.env(?:\..*)?|.*\.(?:pem|key))$", re.I)
 ALLOWED_NAME = re.compile(r"^\.env\.(?:example|sample|template)$", re.I)
 
@@ -77,9 +79,23 @@ def finding(rule, severity, path, line, message):
 def secrets_in(line):
     """Yield (rule, severity, value) for a line. Callers must not print value."""
     for name, level, regex in SECRETS:
-        match = regex.search(line[:MAX_LINE])
-        if match:
-            yield name, level, match.group(0)
+        for start in range(0, max(len(line) - OVERLAP, 1), PIECE - OVERLAP):
+            match = regex.search(line[start:start + PIECE])
+            if match:
+                yield name, level, match.group(0)
+                break
+
+
+def decode(data):
+    """A file's text, or None if it is binary. PowerShell writes UTF-16 with a BOM."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    return None if b"\0" in data else data.decode("utf-8", "replace")
+
+
+def printable(text):
+    """Escape control characters, so a file name cannot forge a line of output."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: "\\x%02x" % ord(m.group(0)), text)
 
 
 def scan_files(root, names):
@@ -103,27 +119,27 @@ def scan_files(root, names):
         except OSError:
             skipped.append(name + " (unreadable)")
             continue
-        if b"\0" in data:
+        text = decode(data)
+        if text is None:
             continue
-        for number, line in enumerate(data.decode("utf-8", "replace").split("\n"), 1):
+        for number, line in enumerate(text.split("\n"), 1):
             for rule, level, _ in secrets_in(line):
                 out.append(finding(rule, level, name, number, "possible secret (value not shown)"))
-    try:
-        out += firebase_check.check_files(files)
-    except firebase_check.CheckError as exc:
-        raise ScanError("Firebase check: %s" % exc)
-    return out, skipped
+    rules, errors = firebase_check.check_files(files)
+    return out + rules, skipped, errors
 
 
 def scan_history(root):
     if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ScanError("history needs a full clone; run git fetch --unshallow first")
     cmd = ["git", "-C", root, "-c", "core.quotepath=off", "log", "--all", "-p", "-U0", "--no-color",
-           "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", "--format=commit %H"]
+           "--no-ext-diff", "--no-textconv", "--text", "--diff-merges=first-parent", "--format=commit %H"]
     out, seen = [], set()
     commit, path, in_hunk = "", "?", False
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         for raw in proc.stdout:
+            if b"\0" in raw:
+                continue  # binary: --text is there for text that .gitattributes hides
             line = raw.decode("utf-8", "replace").rstrip("\n")
             if line.startswith("commit "):
                 commit, in_hunk = line[7:19], False
@@ -148,7 +164,7 @@ def scan(args):
         raise ScanError("not a directory: %s" % args.root)
     root = os.fsdecode(git(root, "rev-parse", "--show-toplevel")).rstrip("\r\n")
     if args.mode == "history":
-        return scan_history(root), []
+        return scan_history(root), [], []
     untracked = paths(git(root, "ls-files", "--others", "--exclude-standard", "-z"))
     if args.mode == "full":
         return scan_files(root, paths(git(root, "ls-files", "-z")) | untracked)
@@ -172,19 +188,26 @@ def main(argv):
     parser.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args(argv)
     try:
-        findings, skipped = scan(args)
+        findings, skipped, errors = scan(args)
     except (OSError, ScanError) as exc:
         print("error: %s" % (exc,), file=sys.stderr)
         return 2
     findings.sort(key=lambda f: (LEVELS.index(f["severity"]), f["path"], f["line"]))
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")  # a file name may not be valid text
     if args.json:
-        print(json.dumps({"mode": args.mode, "findings": findings, "skipped": skipped}, indent=2))
+        print(json.dumps({"mode": args.mode, "findings": findings, "skipped": skipped,
+                          "errors": errors}, indent=2))
     else:
         for item in findings:
-            print("%(severity)-8s %(rule)s  %(path)s:%(line)s  %(message)s" % item)
+            print(printable("%(severity)-8s %(rule)s  %(path)s:%(line)s  %(message)s" % item))
         for name in skipped:
-            print("skipped  %s" % name)
+            print(printable("skipped  %s" % name))
         print("%s scan: %d finding(s)" % (args.mode, len(findings)))
+    for message in errors:
+        print(printable("error: Firebase check: %s" % message), file=sys.stderr)
+    if errors:
+        return 2
     return int(any(f["severity"] in LEVELS[:2] for f in findings))
 
 

@@ -11,14 +11,5 @@ export LC_ALL=C
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib/common.sh"
 
 (( $# <= 1 )) || die "usage: staging-guard.sh [CONFIG]" 2
-config="${1:-security-config.yaml}"
-config_list "$config" project production_domains
-prod=()
-for entry in ${cfg_items[@]+"${cfg_items[@]}"}; do
-  entry="$(normalize_host "$entry")"
-  valid_prod_entry "$entry" || die "staging guard: $lib_reason" 2
-  prod+=("$entry")
-done
-config_scalar "$config" project staging_url
-staging_guard "$cfg_value" ${prod[@]+"${prod[@]}"} || die "staging guard: $lib_reason" 2
+load_staging_config "${1:-security-config.yaml}"
 printf '%s\n' "$parsed_url"
