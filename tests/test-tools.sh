@@ -92,6 +92,41 @@ rtdb_named_in_config() {
   found "public-write:CRITICAL:1"
 }
 
+# project_file PATH TEXT: write a file in the test project.
+project_file() {
+  mkdir -p -- "$(dirname -- "$T/proj/$1")"
+  printf '%s\n' "$2" > "$T/proj/$1"
+}
+
+readonly OPEN_WRITE='{ match /b/{bucket}/o { match /{x=**} { allow write: if true; } } }'
+
+# named_rules KEY SERVICE: firebase.json names a rules file with an unusual extension.
+named_rules() {
+  project_file apps/web/firebase.json "{\"$1\": [{\"rules\": \"../../access.txt\"}]}"
+  project_file access.txt "service $2 $OPEN_WRITE"
+  found "public-write:CRITICAL:1"
+}
+
+# bad_rules_path PATH: firebase.json names a rules file that cannot be checked.
+bad_rules_path() {
+  project_file ../outside.rules "service cloud.firestore $OPEN_WRITE"
+  ln -s ../outside.rules "$T/proj/link.rules"
+  unreadable firebase.json "{\"firestore\": {\"rules\": \"$1\"}}"
+  grep -qF -- "$1" "$T/err" || fail "stderr does not name $1: $(< "$T/err")"
+}
+
+# Only the rules file changed, so firebase.json, which says what it is, is not in the diff.
+diff_reads_unchanged_config() {
+  project_file firebase.json '{"database": {"rules": "access.json"}}'
+  project_file access.json '{"rules": {".write": false}}'
+  git init -q "$T/proj"
+  git -C "$T/proj" add -A
+  commit -m base
+  found "" --mode diff
+  project_file access.json '{"rules": {".write": true}}'
+  found "public-write:CRITICAL:1" --mode diff
+}
+
 unreadable() {
   printf '%s\n' "$2" > "$T/proj/$1"
   git init -q "$T/proj"
@@ -212,6 +247,31 @@ assert len(rules) == 8, len(rules)
 for name, pattern in rules:
     assert re.search(re.escape("(\"%s\", " % name) + r"\"\w+\", " + re.escape(pattern), scan), name
 ' "$REPO/.claude/hooks/pre-bash-guard.sh" "$REPO/scripts/security_scan.py"
+}
+
+# supabase_jwt WANT ISSUER ROLE: a key with that payload, which base64 can align three ways.
+supabase_jwt() {
+  local pad key
+  for pad in "" a ab; do
+    key="$("$PY" -I -c '
+import base64, json, sys
+enc = lambda v: base64.urlsafe_b64encode(json.dumps(v, separators=(",", ":")).encode()).decode().rstrip("=")
+print(".".join((enc({"alg": "HS256", "typ": "JWT"}),
+                enc({"iss": sys.argv[1], "ref": sys.argv[2], "role": sys.argv[3]}), "x" * 43)))
+' "$2" "$pad" "$3")"
+    printf 'createClient(url, "%s")\n' "$key" > "$T/proj/app.js"
+    found "$1"
+    ! grep -qF -- "$key" "$T/out" || fail "the scan printed the key"
+  done
+}
+
+# 2 MB of near matches took almost a minute when the key pattern had no length limit.
+near_matches_are_fast() {
+  "$PY" -I -c 'print("-eyJa" * 400000)' > "$T/proj/app.js"
+  git init -q "$T/proj"
+  run "$PY" -I -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)' \
+    "$PY" -I "$REPO/scripts/security_scan.py" --root "$T/proj" --mode full
+  expect_rc 0
 }
 
 # --- staging guard ----------------------------------------------------------
@@ -409,6 +469,56 @@ run_test "hosting: a full header set passes" hosting "" \
 run_test "firebase: broken JSON is an error, not a pass" unreadable database.rules.json '{"rules": '
 run_test "firebase: unbalanced rules are an error, not a pass" unreadable firestore.rules \
   'service cloud.firestore { match /a/{id} { allow read: if false; }'
+for cond in 'true || request.auth != null' 'request.auth != null || (true)' '1 == 1' '!false' \
+  '!(1 != 1)' 'true && !false' 'resource.data.a == "x" || true'; do
+  run_test "firestore: always true is public: $cond" firestore "public-write:CRITICAL:4" \
+    "match /a/{id} { allow write: if $cond; }"
+done
+for cond in 'request.time <= timestamp.date(2099, 1, 1)' 'timestamp.date(2099, 1, 1) > request.time' \
+  'timestamp.date(2099, 1, 1) >= request.time || request.auth != null'; do
+  run_test "firestore: open until a date: $cond" firestore "public-write:CRITICAL:4" \
+    "match /a/{id} { allow write: if $cond; }"
+done
+for cond in 'request.auth.uid != ""' 'null != request.auth' 'request.auth != null && request.auth.uid != null' \
+  'request.auth != null || request.auth.uid == id' \
+  'request.auth != null && request.time < timestamp.date(2099, 1, 1)'; do
+  run_test "firestore: any signed-in user: $cond" firestore "any-user-write:MEDIUM:4" \
+    "match /a/{id} { allow write: if $cond; }"
+done
+for cond in 'true && request.auth.uid == id' '!true' '1 == 2' 'false || request.auth.uid == id' \
+  'isOwner(id, true || false)' 'resource.data.a == " || true || "' '(request.auth.uid == id) && (true || false)' \
+  'request.auth.uid == id ? true : false || true' '!(request.auth.uid == id)' ')(' ; do
+  run_test "firestore: not open: $cond" firestore "" "match /a/{id} { allow write: if $cond; }"
+done
+for text in 'a{1,2}' '[{]' 'a;}' 'allow read; ok' "it's // {" 'a\"}'; do
+  run_test "firestore: a string is not syntax: $text" firestore "public-write:CRITICAL:6" \
+    "function ok(x) { return x.matches(\"$text\"); }" \
+    "match /a/{id} { allow write: if ok(id) && id != \"$text\"; }" \
+    'match /b/{id} { allow write: if true; }'
+done
+run_test "rtdb: always true is public" rtdb "public-write:CRITICAL:1" \
+  '{"rules": {"a": {".write": "auth !== null || true"}}}'
+run_test "rtdb: strict comparison with null is any signed-in user" rtdb "any-user-write:MEDIUM:1" \
+  '{"rules": {"a": {".write": "auth !== null"}}}'
+run_test "rtdb: a string in a condition is not syntax" rtdb "" \
+  "{\"rules\": {\"a\": {\".write\": \"data.val() == ' || true || '\"}}}"
+run_test "firebase: a Firestore rules file is found by its name in firebase.json" named_rules firestore cloud.firestore
+run_test "firebase: a Storage rules file is found by its name in firebase.json" named_rules storage firebase.storage
+run_test "firebase: a rules file that does not exist is an error" bad_rules_path gone.rules
+run_test "firebase: a rules path outside the project is an error" bad_rules_path ../outside.rules
+if [[ "${OSTYPE:-}" != msys* && "${OSTYPE:-}" != cygwin* ]]; then
+  run_test "firebase: a rules link to outside the project is an error" bad_rules_path link.rules
+fi
+run_test "firebase: diff mode knows a changed rules file from an unchanged firebase.json" diff_reads_unchanged_config
+run_test "firebase: a condition nested too deep is an error, not a crash" unreadable firestore.rules \
+  "service cloud.firestore { match /a/{id} { allow write: if $(printf '!(%.0s' {1..3000})true$(printf ')%.0s' {1..3000}); } }"
+run_test "hosting: headers on one path do not cover the site" hosting "hosting-headers:LOW:1" \
+  '{"hosting": {"public": "dist", "headers": [{"source": "/admin/**", "headers": [{"key": "Content-Security-Policy", "value": "frame-ancestors none"}, {"key": "X-Content-Type-Options", "value": "nosniff"}]}]}}'
+run_test "secret: a Supabase service_role key is found" supabase_jwt "supabase-service-key:HIGH:1" supabase service_role
+run_test "secret: a Supabase anon key passes" supabase_jwt "" supabase anon
+run_test "secret: the public key of a local Supabase passes" supabase_jwt "" supabase-demo service_role
+run_test "secret: near matches do not stall the scan" near_matches_are_fast
+run_test "secret: a Supabase secret key is found" secret "supabase-secret-key:HIGH:2" "sb_""secret_$(printf 'a1B2%.0s' {1..8})"
 run_test "secret: a token is found and never printed" secret "github-token:HIGH:2" "$TOKEN"
 run_test "secret: a database URL with a password" secret "database-url:HIGH:2" 'postgres:''//app:hunter22@db.internal/x'
 run_test "secret: a local database URL passes" secret "" "postgres://app:hunter22@localhost/x"

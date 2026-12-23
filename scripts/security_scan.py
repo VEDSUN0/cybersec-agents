@@ -49,6 +49,12 @@ SECRETS = tuple((name, level, re.compile(pattern)) for name, level, pattern in (
     ("assigned-secret", "MEDIUM",
      r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token)[\"']?\s*[:=]\s*"
      r"[\"'](?=[^\"']*[0-9])(?=[^\"']*[a-z])(?![^\"']*(?:example|\$\{|<))[^\"'\s]{12,}[\"']"),
+    ("supabase-secret-key", "HIGH", r"\bsb_secret_[A-Za-z0-9_-]{20,}"),
+    # A JWT whose payload holds "service_role", in each of its three base64 alignments.
+    # The lookahead skips the published key of a local Supabase (issuer supabase-demo).
+    ("supabase-service-key", "HIGH",
+     r"\beyJ[\w-]{10,200}\.(?!eyJpc3MiOiJzdXBhYmFzZS1kZW1v)[\w-]{0,1000}"
+     r"(?:c2VydmljZV9yb2xl|NlcnZpY2Vfcm9sZ|zZXJ2aWNlX3JvbG)[\w-]{0,1000}\."),
 ))
 
 
@@ -98,7 +104,8 @@ def printable(text):
     return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: "\\x%02x" % ord(m.group(0)), text)
 
 
-def scan_files(root, names):
+def scan_files(root, names, project):
+    """Scan names. project: every file in the project, to find each firebase.json."""
     out, files, skipped = [], {}, []
     for name in sorted(names):
         full = os.path.join(root, name)
@@ -125,7 +132,10 @@ def scan_files(root, names):
         for number, line in enumerate(text.split("\n"), 1):
             for rule, level, _ in secrets_in(line):
                 out.append(finding(rule, level, name, number, "possible secret (value not shown)"))
-    rules, errors = firebase_check.check_files(files)
+    configs = {name.replace(os.sep, "/"): os.path.join(root, name) for name in project
+               if os.path.basename(name) == "firebase.json" and os.path.isfile(os.path.join(root, name))
+               and not os.path.islink(os.path.join(root, name))}
+    rules, errors = firebase_check.check_files(root, files, configs)
     return out + rules, skipped, errors
 
 
@@ -166,8 +176,9 @@ def scan(args):
     if args.mode == "history":
         return scan_history(root), [], []
     untracked = paths(git(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    project = paths(git(root, "ls-files", "-z")) | untracked
     if args.mode == "full":
-        return scan_files(root, paths(git(root, "ls-files", "-z")) | untracked)
+        return scan_files(root, project, project)
     if args.base.startswith("-"):
         raise ScanError("--base is not a commit")
     try:
@@ -177,7 +188,7 @@ def scan(args):
                         % args.base)
     changed = git(root, "diff", "--name-only", "-z", "--no-ext-diff", "--diff-filter=ACMRT",
                   base.strip(), "--")
-    return scan_files(root, paths(changed) | untracked)
+    return scan_files(root, paths(changed) | untracked, project)
 
 
 def main(argv):

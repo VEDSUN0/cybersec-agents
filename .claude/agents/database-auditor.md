@@ -31,6 +31,11 @@ browser can reach.
 If the rules files or schema are not in the repo, that is a finding: nobody
 can review them. Name what is missing.
 
+In a diff review, list every collection, path, and table that the changed code
+reads or writes. Find the rule, policy, or grant that covers each one, even in
+a file the diff does not touch. New code under an old broad rule is a finding.
+So is a new collection or table that no rule was written for.
+
 ## 2. Firestore, Realtime Database, and Storage rules
 
 - Default deny. A `match /{document=**}` with any allow applies to every
@@ -42,8 +47,11 @@ can review them. Name what is missing.
 - `create` checks the incoming owner field (`request.resource.data`), and
   `update` checks the stored one (`resource.data`) and stops it from changing.
 - Fields a user must not set (`role`, `isAdmin`, `plan`, `credits`,
-  `tenantId`) are blocked on create and update, for example with
-  `affectedKeys().hasOnly([...])`. Types and sizes are validated.
+  `tenantId`) are blocked on create and update. On create there is no stored
+  document to compare with, so check `request.resource.data.keys().hasOnly([...])`.
+  On update, check
+  `request.resource.data.diff(resource.data).affectedKeys().hasOnly([...])`.
+  Types and sizes are validated.
 - `list` is as strict as `get`. Subcollections have their own rules.
 - Admin rights come from custom claims set by the server, not from a document
   the user can write.

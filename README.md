@@ -29,7 +29,7 @@ On Windows, run these in Git Bash.
 | `/security-check base main` | Reviews everything on your branch |
 | `/security-check full` | Reviews the whole project, database first, and old commits for leaked secrets |
 | `/security-check login` | Reviews one feature or file, old code included |
-| `/security-check database`, `cloud`, or `voice` | Reviews one area |
+| `/security-check database`, `cloud`, or `voice` | Reviews one area. `database` also covers access checks in your code |
 | `/security-fix` | Fixes what the last check found |
 | `/security-fix login` | Hardens one feature, new or old, and adds tests |
 

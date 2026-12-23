@@ -1,9 +1,10 @@
 """Firebase checks for scripts/security_scan.py. Standard library only.
 
-check_files({relative path: full path}) reads every *.rules file, Realtime
-Database rules file, and firebase.json among those files and returns findings
-and errors. An error names a file that could not be parsed: a rules file that
-was not checked must not look like a clean one.
+check_files(root, files, configs) reads every *.rules file, Realtime Database
+rules file, and firebase.json among those files, plus the rules files that such
+a firebase.json names, and returns findings and errors. An error names a file
+that could not be read: a rules file that was not checked must not look like a
+clean one.
 
 This finds rules that are open by construction. It cannot tell whether a
 condition is correct; the database-auditor agent reviews that.
@@ -19,9 +20,14 @@ TOKEN_RE = re.compile(
     r"|\ballow\s+(?P<methods>[a-z]+(?:\s*,\s*[a-z]+)*)\s*(?::\s*if\b(?P<cond>[^;]*))?;"
     r"|(?P<open>\{)|(?P<close>\})")
 ALLOW_RE = re.compile(r"(?<![\w.])allow\s+[a-z]")
-EXPIRY_RE = re.compile(r"^(?:request\.time|now)<[^&|]*$")
-SIGNED_IN = frozenset(("request.auth!=null", "request.auth.uid!=null", "auth!=null",
-                       "auth.uid!=null"))
+EXPIRY_RE = re.compile(r"^(?:request\.time|now)<|>=?(?:request\.time|now)$")
+SIGNED_IN_RE = re.compile(r"^(?:request\.)?auth(?:(?:\.uid)?!=null|\.uid!=(?:\"\"|''))$"
+                          r"|^(?:null!=(?:request\.)?auth(?:\.uid)?|(?:\"\"|'')!=(?:request\.)?auth\.uid)$")
+LITERALS_RE = re.compile(r"^(\d+|true|false|null)([!=]=)(\d+|true|false|null)$")
+# How many people a condition lets in, fewest first. "unknown" needs a human.
+KINDS = ("never", "unknown", "signed-in", "expiring", "open")
+NEGATED = {"never": "open", "open": "never"}
+SITE_WIDE = frozenset(("**", "/**", "**/*", "/**/*", ".*", "/.*", "^.*$", "^/.*$"))
 # Comments, or strings (kept, so that // inside a string is not a comment).
 COMMENT_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/", re.S)
 RTDB_KEY_RE = re.compile(r"\"\.(?:read|write)\"\s*:")
@@ -38,14 +44,52 @@ def strip_comments(text):
     return COMMENT_RE.sub(blank, text)
 
 
+def mask_strings(text):
+    """Blank what is inside strings, so it is not read as syntax. "" stays empty."""
+    def blank(match):
+        token = match.group(0)
+        return token if token[0] == "/" else token[0] + "_" * (len(token) - 2) + token[0]
+    return COMMENT_RE.sub(blank, text)
+
+
+def split_outside_parens(text, operator):
+    parts, depth, start = [], 0, 0
+    for match in re.finditer(r"[(\[]|[)\]]|" + re.escape(operator), text):
+        if match.group(0) == operator:
+            if depth == 0:
+                parts.append(text[start:match.start()])
+                start = match.end()
+        else:
+            depth += 1 if match.group(0) in "([" else -1
+    return parts + [text[start:]]
+
+
 def openness(cond):
-    """open, expiring, signed-in, or None for a condition that needs a human."""
-    flat = re.sub(r"\s+", "", cond).strip("()")
-    if flat == "true":
-        return "open"
-    if EXPIRY_RE.match(flat):
+    """Which of KINDS a condition is."""
+    flat = re.sub(r"\s+", "", mask_strings(cond))
+    return evaluate(flat.replace("!==", "!=").replace("===", "=="))
+
+
+def evaluate(flat):
+    if len(split_outside_parens(flat, "?")) > 1:
+        return "unknown"
+    for operator, pick in (("||", max), ("&&", min)):
+        parts = split_outside_parens(flat, operator)
+        if len(parts) > 1:
+            return pick((evaluate(part) for part in parts), key=KINDS.index)
+    if flat.startswith("!"):
+        return NEGATED.get(evaluate(flat[1:]), "unknown")
+    if flat.startswith("(") and flat.endswith(")"):
+        return evaluate(flat[1:-1])
+    literals = LITERALS_RE.match(flat)
+    if literals:
+        left, operator, right = literals.groups()
+        return "open" if (left == right) == (operator == "==") else "never"
+    if flat in ("true", "false"):
+        return "open" if flat == "true" else "never"
+    if EXPIRY_RE.search(flat):
         return "expiring"
-    return "signed-in" if flat in SIGNED_IN else None
+    return "signed-in" if SIGNED_IN_RE.match(flat) else "unknown"
 
 
 def finding(rule, severity, path, line, message):
@@ -71,7 +115,7 @@ def judge(kind, writes, broad, path, line, where):
 
 
 def check_rules(text, path):
-    text = strip_comments(text)
+    text = mask_strings(strip_comments(text))
     if not re.search(r"\bservice\s+(?:cloud\.firestore|firebase\.storage)\b", text):
         return []
     out, stack, allows = [], [], 0
@@ -146,6 +190,8 @@ def check_hosting(config, path):
     for site in as_objects(config.get("hosting")):
         headers = {}
         for entry in as_objects(site.get("headers")):
+            if entry.get("source", entry.get("regex")) not in SITE_WIDE:
+                continue
             for header in as_objects(entry.get("headers")):
                 headers[str(header.get("key", "")).lower()] = str(header.get("value", "")).lower()
         csp = headers.get("content-security-policy", "")
@@ -155,7 +201,7 @@ def check_hosting(config, path):
             missing.append("x-frame-options (or CSP frame-ancestors)")
         if missing:
             out.append(finding("hosting-headers", "LOW", path, 1,
-                               "Firebase Hosting does not set: " + ", ".join(missing)))
+                               "Firebase Hosting does not set for every page: " + ", ".join(missing)))
         if os.path.normpath(str(site.get("public", "public"))) == ".":
             out.append(finding("hosting-public-root", "HIGH", path, 1,
                                "Firebase Hosting publishes the whole project directory"))
@@ -171,34 +217,64 @@ def read(full, path):
 
 
 def check_config(text, path):
-    """Return the findings in a firebase.json, and the database rules files it names."""
+    """Return the findings in a firebase.json, and {rules file it names: its check}."""
     config = parse_json(text, path)
     if not isinstance(config, dict):
         raise CheckError("%s: expected an object" % path)
-    named = set()
-    for entry in as_objects(config.get("database")):
-        rules = os.path.normpath(os.path.join(os.path.dirname(path), str(entry.get("rules", ""))))
-        named.add(rules.replace(os.sep, "/"))
+    named = {}
+    for key, check in (("firestore", check_rules), ("storage", check_rules), ("database", check_rtdb)):
+        for entry in as_objects(config.get(key)):
+            if entry.get("rules"):
+                rules = os.path.normpath(os.path.join(os.path.dirname(path), str(entry["rules"])))
+                named[rules.replace(os.sep, "/")] = check
     return check_hosting(config, path), named
 
 
-def check_files(files):
-    """files: {path relative to the project, with /: full path}. Returns (findings, errors)."""
+def locate(root, path, config):
+    """The full path of a rules file that a firebase.json names."""
+    full = os.path.realpath(os.path.join(root, path))
+    if not full.startswith(os.path.join(os.path.realpath(root), "")):
+        raise CheckError("%s: names a rules file outside the project: %s" % (config, path))
+    if not os.path.isfile(full):
+        raise CheckError("%s: names a rules file that does not exist: %s" % (config, path))
+    return full
+
+
+def check_files(root, files, configs):
+    """files: {path relative to root, with /: full path}, the files to check.
+    configs: the same for every firebase.json in the project. One that is not in
+    files only tells what kind of rules a file in files holds.
+    Returns (findings, errors)."""
     out, errors = [], []
-    rtdb = {p for p in files if p.rsplit("/", 1)[-1] == "database.rules.json"}
-    for path in sorted(files):
-        if path.rsplit("/", 1)[-1] == "firebase.json":
-            try:
-                found, named = check_config(read(files[path], path), path)
-                out += found
-                rtdb |= named
-            except CheckError as exc:
-                errors.append(str(exc))
-    for path in sorted(files):
-        check = check_rtdb if path in rtdb else check_rules if path.endswith(".rules") else None
-        if check:
-            try:
-                out += check(read(files[path], path), path)
-            except CheckError as exc:
-                errors.append(str(exc))
+
+    def attempt(step, *args):
+        try:
+            return step(*args)
+        except CheckError as exc:
+            errors.append(str(exc))
+        except RecursionError:
+            errors.append("%s: nested too deep to check" % args[-1])
+        return None
+
+    checks = {}
+    for path in files:
+        if path.rsplit("/", 1)[-1] == "database.rules.json":
+            checks[path] = check_rtdb
+        elif path.endswith(".rules"):
+            checks[path] = check_rules
+    targets = dict(files)
+    for path in sorted(configs):
+        result = attempt(lambda p: check_config(read(configs[p], p), p), path)
+        if result is None:
+            continue
+        found, named = result
+        checks.update(named)
+        if path in files:
+            out += found
+            for rules in sorted(set(named) - set(targets)):
+                full = attempt(locate, root, rules, path)
+                if full:
+                    targets[rules] = full
+    for path in sorted(set(checks) & set(targets)):
+        out += attempt(lambda p: checks[p](read(targets[p], p), p), path) or []
     return out, errors

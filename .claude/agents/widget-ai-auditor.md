@@ -56,6 +56,14 @@ websocket session code.
   paths, URLs through the SSRF checks, SQL parameterized).
 - Destructive or costly tools (send, delete, pay, email) need a human
   confirmation step that the model cannot fake.
+- SQL or database queries written by the model run as a read-only role that
+  can reach only the tables the feature needs, with a row limit and a timeout.
+  The database limits them to the caller's rows, for example with row-level
+  security. A prompt that tells the model to filter does not count, and neither
+  does searching the SQL text for bad words.
+- Vector and document search filters by the tenant and user from the session,
+  inside the query. Filtering after the search, or by a value the model chose,
+  can put another customer's documents in the prompt.
 
 ## 4. Embeddable widget
 
