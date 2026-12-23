@@ -810,6 +810,8 @@ for db_cmd in "firebase deploy" "firebase deploy --only firestore:rules" \
   "npx prisma migrate reset --force" "pnpm exec prisma migrate deploy" "./node_modules/.bin/prisma db push" \
   "dotenv -e .env.prod -- prisma migrate deploy" "yarn drizzle-kit push" "cd api && npx prisma db push" \
   "bash -c 'supabase db push'" "psql -h db.internal -c 'DROP TABLE users'" "mysql app -e 'delete from users'" \
+  "supabase db push --dry-run=false" "supabase db push --local=false" "firebase deploy --local" \
+  "prisma db push --local" "prisma migrate deploy --dry-run" "firebase deploy -- --help" \
   "docker compose exec db psql -U app -c 'truncate users'" $'psql app <<SQL\nDROP TABLE users;\nSQL'; do
   run_test "database ask: ${db_cmd//$'\n'/ }" database_ask "$db_cmd"
 done
@@ -820,7 +822,7 @@ run_test "database ask: powershell" database_ask "npx supabase db push" powershe
 run_test "database ask: powershell SQL" database_ask "psql -c 'DROP TABLE users'" powershell
 for db_cmd in "firebase deploy --only hosting" "firebase deploy --only functions:api,hosting" "firebase emulators:start" \
   "firebase deploy --dry-run" "firebase --help deploy" "npm install firebase" "supabase start" "supabase db reset" \
-  "supabase db push --local" "supabase db push --dry-run" "supabase db diff" "npx prisma generate" \
+  "supabase db push --local" "supabase db push --dry-run" "supabase db push --help" "prisma migrate deploy -h" "supabase db diff" "npx prisma generate" \
   "npx prisma migrate dev" "prisma migrate status" "psql app -c 'select dropped from t'" \
   "grep -rn 'supabase db push' docs" "echo firebase deploy" "git commit -m 'run supabase db push'"; do
   run_test "database allow: $db_cmd" hook_case hook-only allow "$db_cmd"
