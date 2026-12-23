@@ -6,9 +6,11 @@
 #     any host other than the project.staging_url host, and
 #   - any PowerShell command that mentions git commit, git push, or a scanner, since only
 #     Bash syntax is parsed; those must go through the Bash tool.
+# It asks the user before a command in DB_CHANGES or SQL_CHANGE, which can change a live
+# database or its access rules. That is a reminder: it cannot see inside scripts.
 # The production rule comes from scripts/lib/common.sh (prod_match); it is not reimplemented here.
 #
-# Allow: exit 0, empty stdout. Deny: exit 0, one PreToolUse deny JSON object on stdout.
+# Allow: exit 0, empty stdout. Deny or ask: exit 0, one PreToolUse JSON object on stdout.
 # Internal failure: exit 2 with "error:" on stderr. Claude Code lets a call through on any
 # other non-zero status, so the EXIT trap turns every other failure into exit 2.
 set -euo pipefail
@@ -40,7 +42,7 @@ trap on_exit EXIT
 
 # Turns the hook JSON (stdin) into NUL-separated records: kind, value, ..., "end".
 #   deny REASON | commit DIR | push DIR | untracked DIR | created "" | text COMMAND
-#   scan SCANNER | host HOST | urlhost HOST
+#   scan SCANNER | host HOST | urlhost HOST | ask COMMAND
 # The Python programs are single-quoted bash strings, so they never contain a single
 # quote (SQ stands in) or a backquote (BQ stands in; the repo lint rejects backquotes).
 # shellcheck disable=SC2016  # the $ signs are Python text, not bash expansions
@@ -83,6 +85,29 @@ WRAPPERS = {
 CHDIR_OPTS = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir"), "wsl": ("--cd",)}
 PS_GUARDED = re.compile(r"\bgit(?:\.exe)?\b.*\b(?:commit|push)\b|\b(?:%s)\b"
                         % "|".join(sorted(SCANNERS)), re.I | re.S)
+# Commands that change a live database: the program, then words that follow it in order.
+DB_CHANGES = (
+    ("firebase", "deploy"), ("firebase", "firestore:delete"), ("firebase", "firestore:bulkdelete"),
+    ("firebase", "firestore:databases:delete"), ("firebase", "database:remove"),
+    ("firebase", "database:set"), ("firebase", "database:update"), ("firebase", "database:import"),
+    ("supabase", "db", "push"), ("supabase", "db", "reset"), ("supabase", "migration", "up"),
+    ("prisma", "migrate", "reset"), ("prisma", "migrate", "deploy"), ("prisma", "db", "push"),
+    ("drizzle-kit", "push"),
+)
+DB_ALIASES = {"firebase-tools": "firebase"}
+# These work on the local database unless one of the options is there.
+DB_LOCAL = {("supabase", "db", "reset"): ("--linked", "--db-url"),
+            ("supabase", "migration", "up"): ("--linked", "--db-url")}
+DB_HARMLESS = frozenset(("--dry-run", "--local", "--help", "-h"))
+FIREBASE_DATA = frozenset(("firestore", "database", "storage", "dataconnect"))
+SQL_CLIENTS = frozenset(("psql", "mysql", "mariadb"))
+SQL_CHANGE = re.compile(r"\b(?:drop|truncate|delete\s+from)\s+[\w\"\[]", re.I)
+# Programs that run the program named in one of their arguments.
+LAUNCHERS = frozenset(("npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "dotenv", "docker",
+                       "podman", "docker-compose"))
+PS_DB = re.compile(r"\b(?:%s)" % "|".join(
+    [r"\b.*\b".join(map(re.escape, words)) + r"\b" for words in DB_CHANGES]
+    + [r"(?:%s)\b.*%s" % ("|".join(sorted(SQL_CLIENTS)), SQL_CHANGE.pattern)]), re.I | re.S)
 SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh"))
 SHELL_VALUE_OPTS = frozenset(("-o", "+o", "-O", "+O", "--rcfile", "--init-file"))
 RESERVED = frozenset(("!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done",
@@ -375,6 +400,42 @@ def shell_args(argv, cwd, stdin_other, body, depth, tainted, ctx):
     return None
 
 
+def option_values(args, name):
+    for k, a in enumerate(args):
+        flag, eq, value = a.partition("=")
+        if flag == name:
+            yield value if eq else "".join(args[k + 1:k + 2])
+
+
+def database_change(argv, body):
+    """The command to ask about when argv changes a live database, else None."""
+    known = SQL_CLIENTS | {words[0] for words in DB_CHANGES}
+    names = [DB_ALIASES.get(base(a), base(a)) for a in argv]
+    places = range(len(argv)) if names[0] in LAUNCHERS else (0,)
+    at = next((k for k in places if names[k] in known), None)
+    if at is None:
+        return None
+    name, args = names[at], argv[at + 1:]
+    if name in SQL_CLIENTS:
+        found = SQL_CHANGE.search("\n".join(args + [body or ""]))
+        return name + " with DROP, TRUNCATE, or DELETE" if found else None
+    flags = {a.split("=", 1)[0] for a in args}
+    if flags & DB_HARMLESS:
+        return None
+    for words in DB_CHANGES:
+        rest = iter(args)
+        if words[0] != name or not all(word in rest for word in words[1:]):
+            continue
+        if words in DB_LOCAL and not flags & set(DB_LOCAL[words]):
+            continue
+        only = [t.split(":", 1)[0] for v in option_values(args, "--only") for t in v.split(",")]
+        if words == ("firebase", "deploy") and only and not FIREBASE_DATA & set(only) \
+                and not any("$" in target for target in only):
+            continue
+        return " ".join(words)
+    return None
+
+
 def simple(argv, cwd, piped, redir, body, depth, tainted, ctx):
     xargs, here = False, cwd
     while True:
@@ -415,6 +476,9 @@ def simple(argv, cwd, piped, redir, body, depth, tainted, ctx):
     if name == "git":
         git(argv, here, ctx)
         return cwd
+    change = database_change(argv, body)
+    if change:
+        ctx.records.append(("ask", change))
     stdin = piped or redir or body is not None or xargs or tainted
     if name in CONTAINER_RUNNERS:
         container(argv, stdin, ctx)
@@ -545,7 +609,7 @@ def check(raw):
         if PS_GUARDED.search(command):
             raise Deny("run git commit, git push, and active scanners with the Bash tool, "
                        "where this hook can check them")
-        return []
+        return [("ask", "this command")] if PS_DB.search(command) else []
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not cwd or "\0" in cwd:
         cwd = None
@@ -681,18 +745,20 @@ def main():
 main()
 '
 
-# deny REASON: print the PreToolUse deny decision and stop with exit 0.
-deny() {
-  local reason="$PREFIX$1"
+deny() { decide deny "$1"; }
+
+# decide DECISION REASON: print the PreToolUse decision (deny or ask) and stop with exit 0.
+decide() {
+  local reason="$PREFIX$2"
   if [[ -z "$PY" ]]; then
     printf 'error: %s\n' "$reason" >&2
     exit 2
   fi
-  GUARD_REASON="$reason" "$PY" -I -c '
+  GUARD_DECISION="$1" GUARD_REASON="$reason" "$PY" -I -c '
 import json, os, sys
 decision = {"hookSpecificOutput": {
     "hookEventName": "PreToolUse",
-    "permissionDecision": "deny",
+    "permissionDecision": os.environ["GUARD_DECISION"],
     "permissionDecisionReason": os.environ["GUARD_REASON"],
 }}
 sys.stdout.buffer.write((json.dumps(decision) + "\n").encode("ascii"))
@@ -900,6 +966,7 @@ if ! run_parser; then
   exit 2
 fi
 
+ask=""
 i=0
 last=$(( ${#records[@]} - 1 ))
 while (( i < last )); do
@@ -914,7 +981,12 @@ while (( i < last )); do
     scan) scanner="$value"; load_guard ;;
     host) check_host "$value" ;;
     urlhost) check_url_host "$value" ;;
+    ask) ask="$value" ;;
     *) deny "unknown parser record: $kind" ;;
   esac
 done
+# Last, so that a deny for any other part of the command wins.
+if [[ -n "$ask" ]]; then
+  decide ask "$ask can change a live database or its access rules. Check which project it targets, and that a backup exists, before you approve"
+fi
 exit 0

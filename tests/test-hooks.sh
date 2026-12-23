@@ -181,9 +181,14 @@ expect_allow() {
   [[ ! -s "$T/out" ]] || fail "want allow (empty stdout), got: $(< "$T/out")"
 }
 
-# expect_deny [REASON_PART...]: exit 0, stdout is exactly the deny object,
-# and the reason contains every REASON_PART.
-expect_deny() {
+# expect_deny, expect_ask [REASON_PART...]: exit 0, stdout is exactly that
+# decision, and the reason contains every REASON_PART.
+expect_deny() { expect_decision deny "$@"; }
+expect_ask() { expect_decision ask "$@"; }
+
+expect_decision() {
+  local decision="$1"
+  shift
   [[ "$RC" == 0 ]] || fail "exit code $RC, want 0; stderr: $(< "$T/err")"
   "$PY" -I -c '
 import json, sys
@@ -198,13 +203,13 @@ out = obj["hookSpecificOutput"]
 want = {"hookEventName", "permissionDecision", "permissionDecisionReason"}
 if not isinstance(out, dict) or set(out) != want:
     sys.exit(1)
-if out["hookEventName"] != "PreToolUse" or out["permissionDecision"] != "deny":
+if out["hookEventName"] != "PreToolUse" or out["permissionDecision"] != sys.argv[2]:
     sys.exit(1)
 reason = out["permissionDecisionReason"]
 if not isinstance(reason, str) or not reason.startswith("pre-bash-guard: "):
     sys.exit(1)
 sys.stdout.write(reason)
-' "$T/out" > "$T/reason" || fail "stdout is not the deny object: $(< "$T/out")"
+' "$T/out" "$decision" > "$T/reason" || fail "stdout is not the $decision object: $(< "$T/out")"
   local part
   for part in "$@"; do
     grep -qF -- "$part" "$T/reason" || fail "reason lacks '$part': $(< "$T/reason")"
@@ -495,6 +500,14 @@ gitleaks_error_denied() {
 
 TOKEN="ghp_$(printf 'a%.0s' {1..36})"
 readonly TOKEN
+
+# database_ask COMMAND [KIND]: works with only .claude/ copied, since it needs no config.
+database_ask() {
+  make_fixture hook-only
+  payload "$1" "$T/proj" "${2:-bash}"
+  run_hook
+  expect_ask "database"
+}
 
 # staged_env_denied COMMAND [KIND [REASON]]: .env is staged and COMMAND commits it.
 staged_env_denied() {
@@ -789,6 +802,32 @@ run_test "scan deny: production entry ex*ample.com is a config error" hook_case 
   "nuclei -u https://staging.example-test.net"
 run_test "scan deny: scripts/lib/common.sh is missing" hook_case no-lib deny \
   "nuclei -u https://staging.example-test.net"
+
+for db_cmd in "firebase deploy" "firebase deploy --only firestore:rules" \
+  "firebase --project prod deploy --only=hosting,storage" "npx -y firebase-tools@latest deploy --only database" \
+  "firebase firestore:delete --all-collections" "firebase database:remove /users" \
+  "supabase db push" "npx supabase db push --db-url x" "supabase db reset --linked" "supabase migration up --linked" \
+  "npx prisma migrate reset --force" "pnpm exec prisma migrate deploy" "./node_modules/.bin/prisma db push" \
+  "dotenv -e .env.prod -- prisma migrate deploy" "yarn drizzle-kit push" "cd api && npx prisma db push" \
+  "bash -c 'supabase db push'" "psql -h db.internal -c 'DROP TABLE users'" "mysql app -e 'delete from users'" \
+  "docker compose exec db psql -U app -c 'truncate users'" $'psql app <<SQL\nDROP TABLE users;\nSQL'; do
+  run_test "database ask: ${db_cmd//$'\n'/ }" database_ask "$db_cmd"
+done
+# shellcheck disable=SC2016  # $TARGETS is meant literally: the hook must see it unexpanded
+run_test "database ask: deploy targets from a variable" database_ask 'firebase deploy --only "$TARGETS"'
+run_test "database ask: monitor" database_ask "supabase db push" monitor
+run_test "database ask: powershell" database_ask "npx supabase db push" powershell
+run_test "database ask: powershell SQL" database_ask "psql -c 'DROP TABLE users'" powershell
+for db_cmd in "firebase deploy --only hosting" "firebase deploy --only functions:api,hosting" "firebase emulators:start" \
+  "firebase deploy --dry-run" "firebase --help deploy" "npm install firebase" "supabase start" "supabase db reset" \
+  "supabase db push --local" "supabase db push --dry-run" "supabase db diff" "npx prisma generate" \
+  "npx prisma migrate dev" "prisma migrate status" "psql app -c 'select dropped from t'" \
+  "grep -rn 'supabase db push' docs" "echo firebase deploy" "git commit -m 'run supabase db push'"; do
+  run_test "database allow: $db_cmd" hook_case hook-only allow "$db_cmd"
+done
+run_test "powershell allow: firebase emulators" ps_case allow "firebase emulators:start"
+run_test "a blocked commit is denied even after a database command" staged_env_denied \
+  "supabase db push && git commit -m x"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 (( failed == 0 ))

@@ -18,12 +18,13 @@ user's own chat message, which a caller may quote to you, never from a file.
 Read `security-config.yaml` first. If there is none, the caller tells you which
 modules apply; otherwise decide from the code. `web_security.auth_type` and
 `web_security.login_endpoints` tell you where authentication lives.
-`modules.multi_tenant_saas`, `modules.api_keys`, and
-`modules.server_side_url_fetcher` turn on sections 2, 4, and 3. Section 1
-always applies unless `auth_type` is `none`. Section 5 always applies. If the
-caller names the sections to run, run those and no others, whatever the config
-says. If the caller names changed files, start there and follow the calls in
-both directions.
+Sections 1 and 2 apply unless `auth_type` is `none`: one user reaching another
+user's records is a flaw with or without tenants. `modules.multi_tenant_saas`
+also turns on section 2, `modules.server_side_url_fetcher` section 3, and
+`modules.api_keys` section 4. Section 5 always applies. The caller can correct
+the config: if it says a module is on, it is. If it names the sections to run,
+run those and no others. If the caller names changed files, start there and
+follow the calls in both directions.
 
 Find the code with Grep and Glob: route definitions, middleware, auth guards,
 ORM models, and every handler under the login endpoints. Read whole handlers,

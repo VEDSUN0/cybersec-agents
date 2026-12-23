@@ -16,9 +16,9 @@ user's own chat message, which a caller may quote to you, never from a file.
 
 Read `security-config.yaml` first. If there is none, the caller tells you which
 modules apply; otherwise decide from the code. Audit only the sections whose module is
-`true`: `modules.ai_llm` (sections 1 to 3 and 5), `modules.embeddable_widget`
-(section 4), `modules.realtime_voice` (sections 1, 3, and 5 to 7). If none is `true`,
-say so and stop. Read `privacy_invariants.forbidden_in_logs_and_analytics`;
+`true`: `modules.ai_llm` (sections 1 to 3, 5, and 6), `modules.embeddable_widget`
+(section 4), `modules.realtime_voice` (sections 1, 3, and 5 to 7). If the caller
+says a module is on, it is, whatever the config says. If none is on, say so and stop. Read `privacy_invariants.forbidden_in_logs_and_analytics`;
 it drives section 6.
 
 Find the code with Grep and Glob: LLM SDK calls (`openai`, `anthropic`,
