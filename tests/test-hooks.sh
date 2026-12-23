@@ -120,7 +120,7 @@ make_fixture() {
 }
 
 # payload COMMAND [CWD [KIND]]: write a PreToolUse payload to $T/payload.json.
-# KIND: bash (default); powershell (tool_name PowerShell); other-tool (tool_name
+# KIND: bash (default); monitor or powershell (that tool_name); other-tool (tool_name
 # Read, same tool_input);
 # no-command (tool_input without command); number-command (command is 42).
 # Values reach python through files, so Git Bash never rewrites them as paths.
@@ -140,6 +140,11 @@ if kind == "other-tool":
     tool_name = "Read"
 elif kind == "powershell":
     tool_name = "PowerShell"
+elif kind == "monitor":
+    tool_name = "Monitor"
+elif kind == "monitor-ws":
+    tool_name = "Monitor"
+    tool_input = {"ws": {"url": "wss://example.com"}}
 elif kind == "no-command":
     tool_input = {"description": "test"}
 elif kind == "number-command":
@@ -311,7 +316,7 @@ settings_matches_both_shells() {
 import json, re, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     entries = json.load(handle)["hooks"]["PreToolUse"]
-for tool in ("Bash", "PowerShell"):
+for tool in ("Bash", "Monitor", "PowerShell"):
     if not any(re.fullmatch(e["matcher"], tool) for e in entries
                if any("pre-bash-guard.sh" in h["command"] for h in e["hooks"])):
         sys.exit("no PreToolUse matcher sends %s to the guard" % tool)
@@ -488,16 +493,130 @@ gitleaks_error_denied() {
   expect_deny
 }
 
+TOKEN="ghp_$(printf 'a%.0s' {1..36})"
+readonly TOKEN
+
+# staged_env_denied COMMAND [KIND [REASON]]: .env is staged and COMMAND commits it.
+staged_env_denied() {
+  make_fixture
+  stage "$T/proj" .env "TOKEN=x"
+  payload "$1" "$T/proj" "${2:-bash}"
+  run_hook
+  expect_deny "${3:-.env}"
+}
+
+monitor_websocket_allowed() {
+  make_fixture
+  payload "" "$T/proj" monitor-ws
+  run_hook
+  expect_allow
+}
+
+# other_repo_denied COMMAND: COMMAND commits in $T/other, not in the payload cwd.
+other_repo_denied() {
+  make_fixture
+  init_repo "$T/other"
+  stage "$T/other" .env "TOKEN=x"
+  payload "$1"
+  run_hook
+  expect_deny "which directory git commit runs in"
+}
+
+new_repo_denied() {
+  make_fixture
+  rm -rf -- "$T/proj/.git"
+  printf 'TOKEN=x\n' > "$T/proj/.env"
+  payload "git init && git add -A && git commit -m x"
+  run_hook
+  expect_deny "run git init or git clone first"
+}
+
+# hidden_by_attributes_denied: .gitattributes turns off the diff of the file.
+hidden_by_attributes_denied() {
+  make_fixture
+  stage "$T/proj" .gitattributes "*.lock -diff"
+  stage "$T/proj" x.lock "$TOKEN"
+  payload "git commit -m x"
+  run_hook
+  expect_deny "x.lock"
+  git -C "$T/proj" commit -q -m x
+  payload "git push"
+  run_hook
+  expect_deny "x.lock"
+}
+
+# utf16_denied COMMAND: PowerShell writes UTF-16.
+utf16_denied() {
+  make_fixture
+  "$PY" -I -c 'import sys; open(sys.argv[1], "wb").write(sys.argv[2].encode("utf-16"))' \
+    "$T/proj/u.txt" "$TOKEN"
+  payload "git add u.txt && git commit -m x"
+  run_hook
+  expect_deny "u.txt"
+  git -C "$T/proj" add u.txt
+  payload "git commit -m x"
+  run_hook
+  expect_deny "u.txt"
+}
+
+large_file_denied() {
+  make_fixture
+  { printf '%01200000d\n' 0; printf '%s\n' "$TOKEN"; } > "$T/proj/big.txt"
+  payload "git add big.txt && git commit -m x"
+  run_hook
+  expect_deny "big.txt"
+}
+
+diff_relative_denied() {
+  make_fixture
+  git -C "$T/proj" config diff.relative true
+  mkdir -- "$T/proj/sub"
+  stage "$T/proj" k.txt "$TOKEN"
+  payload "git commit -m x" "$T/proj/sub"
+  run_hook
+  expect_deny "k.txt"
+}
+
+# merge_case WANT: a merge commit whose conflict was resolved with a token (deny)
+# or with plain text (allow).
+merge_case() {
+  make_fixture
+  local text="plain"
+  if [[ "$1" == "deny" ]]; then text="$TOKEN"; fi
+  git -C "$T/proj" checkout -q -b side
+  stage "$T/proj" README.md "side"
+  git -C "$T/proj" commit -q -m side
+  git -C "$T/proj" checkout -q -
+  stage "$T/proj" README.md "main"
+  git -C "$T/proj" commit -q -m main
+  ! git -C "$T/proj" merge -q side > /dev/null 2>&1 || fail "the merge had no conflict"
+  stage "$T/proj" README.md "$text"
+  git -C "$T/proj" commit -q -m merge
+  payload "git push"
+  run_hook
+  if [[ "$1" == "deny" ]]; then expect_deny "README.md" "github-token"; else expect_allow; fi
+}
+
+symlink_allowed() {
+  make_fixture
+  printf '%s\n' "security-config.yaml" >> "$T/proj/.git/info/exclude"
+  printf '%s\n' "$TOKEN" > "$T/outside"
+  ln -s -- "$T/outside" "$T/proj/link"
+  payload "git add link && git commit -m x"
+  run_hook
+  expect_allow
+}
+
 # --- run --------------------------------------------------------------------
 
 readonly TICK=$'\x60'
 
 run_test "allow: ls" hook_case example allow "ls"
 run_test "allow: git status" hook_case example allow "git status"
-run_test "allow: bash tests/test-scripts.sh" hook_case example allow "bash tests/test-scripts.sh"
+run_test "allow: bash tests/test-tools.sh" hook_case example allow "bash tests/test-tools.sh"
 run_test "allow: ls in a project that copied only .claude/" hook_case hook-only allow "ls"
 run_test "allow: a non-Bash tool, whatever its input" non_bash_tool_allowed
-run_test "settings.json runs the guard for Bash and PowerShell" settings_matches_both_shells
+run_test "settings.json runs the guard for Bash, Monitor, and PowerShell" settings_matches_both_shells
 run_test "powershell allow: git status" ps_case allow "git status"
 run_test "powershell allow: npm test" ps_case allow "npm test"
 run_test "powershell allow: Get-ChildItem" ps_case allow "Get-ChildItem -Recurse src"
@@ -551,6 +670,58 @@ run_test "commit: git add in a directory the hook cannot resolve is denied" hook
 run_test "commit: a gitleaks leak is denied without echoing the secret" gitleaks_leak_denied
 run_test "commit: gitleaks exiting 1 is denied" gitleaks_error_denied
 
+run_test "commit: git init and git commit in one command is denied" new_repo_denied
+run_test "commit: GIT_DIR pointing at another repo is denied" other_repo_denied "GIT_DIR=../other/.git git commit -m x"
+run_test "commit: env -C into another repo is denied" other_repo_denied "env -C ../other git commit -m x"
+run_test "commit: sudo --chdir into another repo is denied" other_repo_denied "sudo --chdir ../other git commit -m x"
+run_test "commit: env -S is denied" staged_env_denied "env -S 'git commit -m x'" bash "env -S"
+for wrapped in "setsid" "stdbuf -oL" "ionice -c 3" "sudo --user root"; do
+  run_test "commit: $wrapped git commit is denied" staged_env_denied "$wrapped git commit -m x"
+done
+# shellcheck disable=SC2016  # the hook must see these unexpanded
+{
+  run_test "commit: \$'git' commit is denied" staged_env_denied '$'"'git' commit -m x"
+  run_test "commit: a program name from a variable is denied" staged_env_denied \
+    'G=git; $G commit -m x' bash "shell expansion"
+  run_test "commit: git commit in \$(( is denied" staged_env_denied 'echo $((git commit -m x) )'
+  run_test "allow: arithmetic with a shift" hook_case example allow 'echo $((1<<2)) && git status'
+  run_test "allow: \$'...' with an escaped quote" hook_case example allow "echo \$'it\\'s' && git status"
+}
+run_test "monitor: git commit is checked" staged_env_denied "git commit -m x" monitor
+run_test "monitor: a websocket is allowed" monitor_websocket_allowed
+run_test "commit, push: a secret in a file with -diff in .gitattributes is denied" hidden_by_attributes_denied
+run_test "commit: a secret in a UTF-16 file is denied" utf16_denied
+run_test "commit: a secret past the first megabyte is denied" large_file_denied
+run_test "commit: diff.relative does not hide files outside the subdirectory" diff_relative_denied
+run_test "commit: a secret in the command itself is denied" hook_case example deny \
+  "echo $TOKEN > n.txt && git add n.txt && git commit -m x" "the command itself"
+# Samples are joined here so this file holds no key-shaped string.
+pad="$(printf 'A%.0s' {1..35})"
+for sample in "aws-access-key AKIA ${pad:0:16}" "aws-access-key ASIA ${pad:0:16}" \
+  "private-key -----BEGIN|PRIVATE|KEY -----" \
+  "github-token ghp _$pad$pad" "github-token gho _$pad$pad" "github-token ghu _$pad$pad" \
+  "github-token ghs _$pad$pad" "github-token ghr _$pad$pad" "github-pat github _pat_$pad" \
+  "slack-token xox b-$pad" "sk-api-key sk -$pad" "stripe-key sk _live_$pad" "stripe-key rk _test_$pad" \
+  "google-api-key AIza $pad"; do
+  read -r rule head rest <<< "$sample"
+  value="$head$rest"
+  run_test "commit: rule $rule sees $head" hook_case example deny \
+    "git commit -m '${value//|/ }'" "secret rule $rule "
+done
+run_test "push: a secret added in a merge commit is denied" merge_case deny
+run_test "push: a clean merge commit is allowed" merge_case allow
+if [[ "${OSTYPE:-}" != msys* && "${OSTYPE:-}" != cygwin* ]]; then
+  run_test "commit: a symlink to a file with a secret is allowed" symlink_allowed
+fi
+
+for scan_cmd in "nuclei -u shop.other-company.org" "nikto -h shop.other-company.org" \
+  "sqlmap --url=shop.other-company.org" "ffuf -u shop.other-company.org/FUZZ -w words.txt"; do
+  run_test "scan deny: a third-party host with no scheme: $scan_cmd" hook_case example deny \
+    "$scan_cmd" "not the staging_url host"
+done
+run_test "scan deny: a target written as a number" hook_case example deny \
+  "nuclei -u 2130706433" "host cannot be checked"
+run_test "scan allow: nikto on the bare staging host" hook_case example allow "nikto -h staging.example-test.net"
 run_test "scan allow: nuclei on the staging URL" hook_case example allow "nuclei -u https://staging.example-test.net"
 run_test "scan allow: nuclei on HTTPS://STAGING.EXAMPLE-TEST.NET." \
   hook_case example allow "nuclei -u HTTPS://STAGING.EXAMPLE-TEST.NET."

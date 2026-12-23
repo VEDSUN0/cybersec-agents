@@ -82,7 +82,7 @@ A hook checks each shell command Claude runs. It blocks:
 - a `git commit` or `git push` that would add a password file (`.env`, `*.pem`, `*.key`) or something that looks like a key or token;
 - an attack tool, such as sqlmap or nuclei, aimed at anything but your staging site.
 
-If it cannot tell what a command does, it blocks it. It sees only commands Claude runs, not ones you type in your own terminal, and it cannot see inside scripts. If gitleaks is already on your computer, the hook uses it too.
+If it cannot tell what a commit, push, or attack command does, it blocks it. It sees only commands Claude runs, not ones you type in your own terminal, and it cannot see inside scripts or git aliases. It catches mistakes; it is not a sandbox against someone trying to get around it. If gitleaks is already on your computer, the hook uses it too.
 
 A Firebase web key looks like a Google API key, so the hook blocks it even though it is not a secret. Keep it in an env file, and limit it to your domains in the Google Cloud console.
 

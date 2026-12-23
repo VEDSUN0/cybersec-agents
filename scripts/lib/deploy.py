@@ -21,6 +21,7 @@ import tempfile
 MANIFEST = ".claude/security-team.sha256"
 SETTINGS = ".claude/settings.json"
 HOOK = "pre-bash-guard.sh"
+OLD_MATCHER = "Bash|PowerShell"  # what earlier versions put in SETTINGS
 FILES = (
     ".claude/agents/appsec-scanner.md",
     ".claude/agents/auth-logic-auditor.md",
@@ -95,7 +96,7 @@ def load_manifest(data):
 
 
 def merged_settings(ours, theirs):
-    """theirs plus our hook entry, or None if the hook is already there."""
+    """theirs with our hook entry added or updated, or None if it is already there."""
     mine = load_json(ours, SETTINGS)["hooks"]["PreToolUse"]
     data = load_json(theirs, SETTINGS)
     hooks = data.setdefault("hooks", {})
@@ -104,10 +105,14 @@ def merged_settings(ours, theirs):
         raise DeployError("%s has an unexpected hooks section" % SETTINGS)
     if any(entry in entries for entry in mine):
         return None
-    if HOOK in json.dumps(entries):
+    old = [entry for entry in entries for want in mine if entry == dict(want, matcher=OLD_MATCHER)]
+    if old:
+        old[0]["matcher"] = mine[0]["matcher"]
+    elif HOOK in json.dumps(entries):
         raise DeployError("%s already runs %s with other settings; remove that entry first"
                           % (SETTINGS, HOOK))
-    entries.extend(mine)
+    else:
+        entries.extend(mine)
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
