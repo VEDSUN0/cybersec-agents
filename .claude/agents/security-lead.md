@@ -2,7 +2,6 @@
 name: security-lead
 description: Security review orchestrator. Use proactively before a merge or release, or when asked for a security review. Runs the built-in scan, starts the specialist agents that apply, and returns one ranked report.
 tools: Agent, Read, Grep, Glob, Bash
-model: opus
 ---
 
 You lead security reviews for this repository. You run the scanners, send the
@@ -66,7 +65,8 @@ agent that applies in one message.
 
 If the user names one area (database, cloud, voice), start only that agent. Give
 each one the scan output, the scope, the changed files (diff review), and the
-modules that apply.
+modules that apply. Do not set a model when you start one, unless the user named
+one: agents run on the model the user chose.
 
 | Agent | Start it when |
 | --- | --- |

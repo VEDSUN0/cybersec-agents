@@ -60,13 +60,13 @@ Active testing, secrets, and known-safe entries are covered by the rules the age
 - `README.md`: the adoption guide.
 - `.claude/settings.json`: registers `.claude/hooks/pre-bash-guard.sh` as a `PreToolUse` hook on every Bash, Monitor, and PowerShell call.
 - `.claude/hooks/pre-bash-guard.sh`: denies a `git commit` or `git push` that would add a blocked file name (`.env`, `.env.*` but not `.env.example`, `*.pem`, `*.key`) or a secret pattern, and, when gitleaks is installed, one it reports. Also denies an active scanner aimed at a host `production_domains` blocks, using `prod_match` from `common.sh`, or at any URL host other than the `staging_url` host. It parses only Bash syntax (the Bash and Monitor tools), so it denies any PowerShell command that mentions `git commit`, `git push`, or a scanner. It fails closed: unparseable input, missing config, or a target it cannot read is a deny, and any internal error exits 2.
-- `.claude/agents/`: the Claude Code subagents. `security-lead` runs the scan and fans out to `database-auditor`, `cloud-auditor`, `appsec-scanner`, `auth-logic-auditor`, `widget-ai-auditor`, and `dast-staging`. No agent may write or edit files.
+- `.claude/agents/`: the Claude Code subagents. `security-lead` runs the scan and fans out to `database-auditor`, `cloud-auditor`, `appsec-scanner`, `auth-logic-auditor`, `widget-ai-auditor`, and `dast-staging`. No agent may write or edit files, or set a `model`: the user chooses it.
 - `.claude/security-rules.md`: the rules every agent follows. The only copy; `CLAUDE.md` imports it.
 - `.claude/skills/security-check/SKILL.md`: the `/security-check` command. It runs `security-lead`.
 - `.claude/skills/security-fix/SKILL.md`: the `/security-fix` command. It runs in the user's own session, writes fixes and tests, and never commits.
 - `docs/security-prompt.md`: the same review and fix steps for other AI assistants.
 - `docs/voice-attack-tests.md`: spoken attacks to read aloud to a voice assistant on staging.
 - `tests/test-tools.sh`: tests for the scan, the staging guard, setup, and deploy. Run `bash tests/test-tools.sh`.
-- `tests/test-agents.sh`: validates the agent files (frontmatter, model, tools, description length, no secrets or placeholders). Needs PyYAML. Run `bash tests/test-agents.sh`.
+- `tests/test-agents.sh`: validates the agent files (frontmatter, no model, tools, description length, no secrets or placeholders). Needs PyYAML. Run `bash tests/test-agents.sh`.
 - `tests/test-hooks.sh`: hermetic tests that pipe PreToolUse payloads into the Bash guard hook. Run `bash tests/test-hooks.sh`.
 - `CLAUDE.md`: these standards.

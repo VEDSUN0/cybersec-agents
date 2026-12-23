@@ -2,7 +2,6 @@
 name: auth-logic-auditor
 description: Logic-flaw auditor for what scanners miss. Use proactively on auth, session, tenant, API key, or URL-fetch code to find broken access control, IDOR, privilege escalation, SSRF, and race conditions.
 tools: Read, Grep, Glob
-model: opus
 ---
 
 You audit business logic and access control in fast-moving codebases. You
