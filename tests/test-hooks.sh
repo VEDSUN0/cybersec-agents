@@ -94,6 +94,7 @@ stage() {
 # make_fixture [VARIANT]: $T/proj, a git repo with README.md and settings.ini
 # committed, plus untracked copies of the hook, common.sh, and the config.
 # VARIANT: example (default), empty-staging, bad-entry, no-config, no-lib,
+# empty-production (the staging URL is a live site that no list names),
 # or hook-only (the hook and nothing else, as if only .claude/ was copied).
 make_fixture() {
   local variant="${1:-example}" proj="$T/proj"
@@ -109,6 +110,9 @@ make_fixture() {
       sed 's#"https://staging.example-test.net"#""#' "$EXAMPLE_CONFIG" > "$proj/security-config.yaml" ;;
     bad-entry)
       sed 's#"app.example.com"#"ex*ample.com"#' "$EXAMPLE_CONFIG" > "$proj/security-config.yaml" ;;
+    empty-production)
+      printf '%s\n' 'project:' '  production_domains: []' '  staging_url: "https://example.com"' \
+        > "$proj/security-config.yaml" ;;
     no-config|hook-only) ;;
     *) fail "unknown fixture variant $variant" ;;
   esac
@@ -121,7 +125,7 @@ make_fixture() {
 
 # payload COMMAND [CWD [KIND]]: write a PreToolUse payload to $T/payload.json.
 # KIND: bash (default); monitor or powershell (that tool_name); other-tool (tool_name
-# Read, same tool_input);
+# Read, same tool_input); mcp__* (that tool_name, with COMMAND as its query);
 # no-command (tool_input without command); number-command (command is 42).
 # Values reach python through files, so Git Bash never rewrites them as paths.
 payload() {
@@ -145,6 +149,9 @@ elif kind == "monitor":
 elif kind == "monitor-ws":
     tool_name = "Monitor"
     tool_input = {"ws": {"url": "wss://example.com"}}
+elif kind.startswith("mcp__"):
+    tool_name = kind
+    tool_input = {"project_id": "p", "query": cmd}
 elif kind == "no-command":
     tool_input = {"description": "test"}
 elif kind == "number-command":
@@ -321,7 +328,7 @@ settings_matches_both_shells() {
 import json, re, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     entries = json.load(handle)["hooks"]["PreToolUse"]
-for tool in ("Bash", "Monitor", "PowerShell"):
+for tool in ("Bash", "Monitor", "PowerShell", "mcp__supabase__execute_sql"):
     if not any(re.fullmatch(e["matcher"], tool) for e in entries
                if any("pre-bash-guard.sh" in h["command"] for h in e["hooks"])):
         sys.exit("no PreToolUse matcher sends %s to the guard" % tool)
@@ -367,9 +374,10 @@ commit_blocked_name() {
   expect_not_echoed "$value"
 }
 
+# env_example_allowed NAME
 env_example_allowed() {
   make_fixture
-  stage "$T/proj" .env.example "DB_PASSWORD="
+  stage "$T/proj" "$1" "DB_PASSWORD="
   payload "git commit -m x"
   run_hook
   expect_allow
@@ -518,6 +526,14 @@ staged_env_denied() {
   expect_deny "${3:-.env}"
 }
 
+# mcp_allow TOOL QUERY
+mcp_allow() {
+  make_fixture hook-only
+  payload "$2" "$T/proj" "$1"
+  run_hook
+  expect_allow
+}
+
 monitor_websocket_allowed() {
   make_fixture
   payload "" "$T/proj" monitor-ws
@@ -650,7 +666,10 @@ run_test "fail closed: command is not a string" fail_closed_kind number-command
 run_test "fail closed: command has an unclosed quote" hook_case example deny 'echo "unclosed'
 
 run_test "commit: a clean staged file is allowed and gitleaks scans --staged with --redact" commit_clean_allowed
-run_test "commit: staged .env.example is allowed" env_example_allowed
+for name in .env.example .env.sample example.env; do
+  run_test "commit: staged $name is allowed" env_example_allowed "$name"
+done
+run_test "commit: staged prod.env is denied" commit_blocked_name prod.env
 run_test "commit: staged .env is denied" commit_blocked_name .env
 run_test "commit: staged deploy/.env is denied" commit_blocked_name deploy/.env
 run_test "commit: staged .env.production is denied" commit_blocked_name .env.production
@@ -710,12 +729,19 @@ run_test "commit: a secret in the command itself is denied" hook_case example de
   "echo $TOKEN > n.txt && git add n.txt && git commit -m x" "the command itself"
 # Samples are joined here so this file holds no key-shaped string.
 pad="$(printf 'A%.0s' {1..35})"
+hex="$(printf '0a1b2c3d%.0s' {1..6})"
 for sample in "aws-access-key AKIA ${pad:0:16}" "aws-access-key ASIA ${pad:0:16}" \
   "private-key -----BEGIN|PRIVATE|KEY -----" \
   "github-token ghp _$pad$pad" "github-token gho _$pad$pad" "github-token ghu _$pad$pad" \
   "github-token ghs _$pad$pad" "github-token ghr _$pad$pad" "github-pat github _pat_$pad" \
   "slack-token xox b-$pad" "sk-api-key sk -$pad" "stripe-key sk _live_$pad" "stripe-key rk _test_$pad" \
-  "google-api-key AIza $pad"; do
+  "google-api-key AIza $pad" "elevenlabs-key sk _$hex" "groq-key gsk _$hex" "huggingface-token hf _$hex" \
+  "replicate-token r8 _$hex" "xai-key xai -$hex" "sendgrid-key SG .${hex:0:22}.${hex:0:43}" \
+  "stripe-webhook-secret whsec _${hex:0:32}" "twilio-auth-token twilio _auth_token=${hex:0:32}" \
+  "google-oauth-secret GOCSPX -${hex:0:28}" "gitlab-token glpat -${hex:0:20}" "npm-token npm _${hex:0:36}" \
+  "supabase-access-token sbp _${hex:0:40}" "slack-webhook https ://hooks.slack.com/services/T0AAAAAAA/B0AAAAAAA/${hex:0:24}" \
+  "database-url postgres ://app:hunter22@db.internal/x" "supabase-secret-key sb _secret_$hex" \
+  "supabase-service-key eyJ $hex.c2VydmljZV9yb2xl$hex.x"; do
   read -r rule head rest <<< "$sample"
   value="$head$rest"
   run_test "commit: rule $rule sees $head" hook_case example deny \
@@ -796,6 +822,24 @@ run_test "scan deny: nuclei -l hosts.txt" hook_case example deny "nuclei -l host
 run_test "scan deny: nuclei --list=hosts.txt" hook_case example deny "nuclei --list=hosts.txt"
 run_test "scan deny: staging_url is empty" hook_case empty-staging deny \
   "nuclei -u https://staging.example-test.net"
+run_test "scan deny: the staging URL when no production domain is listed" hook_case empty-production deny \
+  "nuclei -u https://example.com" "production_domains is empty"
+for scan_cmd in "hydra -l admin -P p.txt example.com http-post-form /login:u=^USER^" "hydra ssh://example.com" \
+  "nmap -A example.com" "nmap -p 443 staging.example-test.net shop.other-company.org" "nmap 10.0.0.0/24" \
+  "masscan -p80 10.0.0.1" "medusa -h example.com -u admin -P p.txt -M ssh" "wfuzz -w w.txt https://example.com/FUZZ" \
+  "wfuzz -w w.txt -u example.com/FUZZ" "feroxbuster -u https://example.com" "feroxbuster --url example.com" \
+  "dirsearch -u example.com" "wpscan --url example.com" "docker run --rm instrumentisto/nmap example.com"; do
+  run_test "scan deny: $scan_cmd" hook_case example deny "$scan_cmd"
+done
+for scan_cmd in "nmap -iL hosts.txt" "nmap -iR 100" "hydra -l admin -P p.txt -M hosts.txt ssh"; do
+  run_test "scan deny: targets that are not on the command line: $scan_cmd" hook_case example deny \
+    "$scan_cmd" "from a file"
+done
+for scan_cmd in "nmap -sV -p 443 -oN out.txt staging.example-test.net" "nmap --version" \
+  "hydra -l admin -P p.txt staging.example-test.net http-post-form /login:u=^USER^" \
+  "wfuzz -w w.txt https://staging.example-test.net/FUZZ" "feroxbuster -u https://staging.example-test.net"; do
+  run_test "scan allow: $scan_cmd" hook_case example allow "$scan_cmd"
+done
 run_test "scan deny: no security-config.yaml" hook_case no-config deny \
   "nuclei -u https://staging.example-test.net"
 run_test "scan deny: production entry ex*ample.com is a config error" hook_case bad-entry deny \
@@ -812,6 +856,11 @@ for db_cmd in "firebase deploy" "firebase deploy --only firestore:rules" \
   "bash -c 'supabase db push'" "psql -h db.internal -c 'DROP TABLE users'" "mysql app -e 'delete from users'" \
   "supabase db push --dry-run=false" "supabase db push --local=false" "firebase deploy --local" \
   "prisma db push --local" "prisma migrate deploy --dry-run" "firebase deploy -- --help" \
+  "dropdb prod" "dropdb -h db.internal prod" "redis-cli FLUSHALL" "redis-cli -h db.internal flushdb" \
+  "mysqladmin -h db.internal drop app" "gcloud sql databases delete app --instance=main" \
+  "gcloud sql instances delete main" "gcloud --project prod firestore databases delete --database=x" \
+  "psql -c 'ALTER TABLE users DISABLE ROW LEVEL SECURITY'" "psql -c 'alter table users no force row level security'" \
+  "mongosh --eval 'db.dropDatabase()'" "mongosh app --eval 'db.users.deleteMany({})'" \
   "docker compose exec db psql -U app -c 'truncate users'" $'psql app <<SQL\nDROP TABLE users;\nSQL'; do
   run_test "database ask: ${db_cmd//$'\n'/ }" database_ask "$db_cmd"
 done
@@ -819,11 +868,21 @@ done
 run_test "database ask: deploy targets from a variable" database_ask 'firebase deploy --only "$TARGETS"'
 run_test "database ask: monitor" database_ask "supabase db push" monitor
 run_test "database ask: powershell" database_ask "npx supabase db push" powershell
+run_test "database ask: powershell redis" database_ask "redis-cli flushall" powershell
+run_test "database ask: MCP SQL" database_ask $'select 1;\nDROP\n TABLE users' mcp__supabase__execute_sql
+for tool in mcp__supabase__apply_migration mcp__claude_ai_Supabase__reset_branch mcp__firebase__firestore_delete_document \
+  mcp__mongodb__drop-database mcp__mongodb__delete-many; do
+  run_test "database ask: $tool" database_ask "x" "$tool"
+done
+run_test "database allow: an MCP query that only reads" mcp_allow mcp__supabase__execute_sql "select dropped from t"
+run_test "database allow: an MCP tool that is not a database" mcp_allow mcp__github__create_issue "DROP TABLE users"
+run_test "database allow: deleting a git branch over MCP" mcp_allow mcp__github__delete_branch "old"
 run_test "database ask: powershell SQL" database_ask "psql -c 'DROP TABLE users'" powershell
 for db_cmd in "firebase deploy --only hosting" "firebase deploy --only functions:api,hosting" "firebase emulators:start" \
   "firebase deploy --dry-run" "firebase --help deploy" "npm install firebase" "supabase start" "supabase db reset" \
   "supabase db push --local" "supabase db push --dry-run" "supabase db push --help" "prisma migrate deploy -h" "supabase db diff" "npx prisma generate" \
-  "npx prisma migrate dev" "prisma migrate status" "psql app -c 'select dropped from t'" \
+  "dropdb --help" "redis-cli get flushed" "gcloud sql databases list" "psql app -c 'alter table t enable row level security'" \
+  "mongosh --eval 'db.users.find()'" "npx prisma migrate dev" "prisma migrate status" "psql app -c 'select dropped from t'" \
   "grep -rn 'supabase db push' docs" "echo firebase deploy" "git commit -m 'run supabase db push'"; do
   run_test "database allow: $db_cmd" hook_case hook-only allow "$db_cmd"
 done
