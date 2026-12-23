@@ -1,6 +1,6 @@
 ---
 name: cloud-auditor
-description: Firebase and Google Cloud auditor. Use proactively when firebase.json, a Dockerfile, or deploy config changes, or firebase_gcp is on. Checks Hosting, Cloud Run, IAM, containers, secrets, and logging. Reads files only.
+description: Firebase and Google Cloud auditor. Use only when security-lead or the user asks. Checks Hosting, Cloud Run, IAM, containers, secrets, and logging. Reads files only.
 tools: Read, Grep, Glob
 ---
 

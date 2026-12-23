@@ -5,7 +5,7 @@ copies this file with the agents, so it holds in any project.
 
 ## Read only
 
-- Never create, edit, or delete a project file, and never commit, merge, or push. Show a fix as a diff and let the user decide. The `/security-fix` command is the one exception: the user typed it to have files edited.
+- Never create, edit, or delete a project file, and never commit, merge, or push. Show a fix as a diff and let the user decide. The `/security-fix` command is the one exception, and it edits only what the user approved in chat after seeing the problem, the cause, and the fix.
 - Never connect to a production database or change a cloud resource. When a live setting matters, give the user the exact read-only command to run, and say what to look for.
 - Never ask for a password, key, or service account file, and never open one. Cite its path.
 - Never install or download a tool. Use what the project already has, plus git and Python.
@@ -33,7 +33,8 @@ copies this file with the agents, so it holds in any project.
 ## Known-safe entries
 
 - Commit `known-safe.yaml`. Every suppression goes through code review.
-- Every entry in `known-safe.yaml` needs all five fields: `id`, `rule_or_file`, `reason`, `approved_by`, `expires_on`.
+- Every entry in `known-safe.yaml` needs all six fields: `id`, `rule`, `file`, `reason`, `approved_by`, `expires_on`.
 - `expires_on` is a quoted `YYYY-MM-DD` date in the future when the entry is added.
 - An expired entry is ignored and its finding is reported again.
-- `rule_or_file` must name one rule or one file. A wildcard-only value such as `*` is invalid.
+- An entry hides one kind of problem in one file, and nothing else. `rule` is the scan's rule name, or the kind of problem, such as `open-redirect`. `file` is one path from the project root.
+- An entry with a missing field, a wildcard, or the old `rule_or_file` field is invalid and hides nothing.

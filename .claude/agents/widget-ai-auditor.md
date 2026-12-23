@@ -1,6 +1,6 @@
 ---
 name: widget-ai-auditor
-description: LLM, voice, and embeddable widget auditor. Use proactively when ai_llm, realtime_voice, or embeddable_widget is on in security-config.yaml, or when chat, prompt, tool-calling, iframe, or postMessage code changes.
+description: LLM, voice, and embeddable widget auditor. Use only when security-lead or the user asks. Checks chat, prompt, tool-calling, voice, iframe, and postMessage code.
 tools: Read, Grep, Glob
 ---
 

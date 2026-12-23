@@ -3,9 +3,10 @@
 Python standard library and git only. Nothing is downloaded, no network is
 used, and nothing from the project is executed.
 
-  security_scan.py [--mode diff|full|history] [--base REF] [--root DIR] [--json]
+  security_scan.py [--mode diff|full|history] [--base REF | --pushed] [--root DIR] [--json]
 
-  diff     files changed since REF (default HEAD), plus untracked files
+  diff     files changed since REF (default HEAD), plus untracked files. --pushed
+           finds REF: where the feature that was just pushed began
   full     every file git does not ignore
   history  lines added by every commit on every branch and tag (secrets only)
 
@@ -205,6 +206,37 @@ def scan_history(root):
     return out
 
 
+def pushed_base(root):
+    """The commit that the feature just pushed from this branch started from."""
+    def ask(*args):
+        try:
+            return os.fsdecode(git(root, *args)).strip()
+        except ScanError:
+            return ""
+
+    branch = ask("symbolic-ref", "--quiet", "--short", "HEAD")
+    pushed = ask("rev-parse", "--symbolic-full-name", "@{push}") or ask(
+        "rev-parse", "--symbolic-full-name", "--verify", "--quiet", "refs/remotes/origin/" + branch)
+    if not branch or not pushed:
+        raise ScanError("this branch has not been pushed; use --base REF, or push it first")
+    remote = "refs/remotes/%s/" % pushed.split("/")[2]
+    default = ask("rev-parse", "--symbolic-full-name", "--verify", "--quiet", remote + "HEAD")
+    for name in ("main", "master"):
+        default = default or ask("rev-parse", "--symbolic-full-name", "--verify", "--quiet", remote + name)
+    if default and default != pushed:
+        base = ask("merge-base", default, pushed)
+        if base and base != ask("rev-parse", pushed):
+            return base
+    # The default branch, or a branch already merged into it: undo the last push.
+    log = ask("log", "--walk-reflogs", "--format=%H %gs", pushed).splitlines()
+    last = next((k for k, entry in enumerate(log) if entry.endswith("update by push")), None)
+    if last is None:
+        raise ScanError("no push from this computer is on record; use --base REF")
+    if last + 1 == len(log):
+        raise ScanError("this was the first push, so everything is new; use --mode full")
+    return log[last + 1].split()[0]
+
+
 def scan(args):
     root = os.path.realpath(args.root)
     if not os.path.isdir(root):
@@ -218,6 +250,8 @@ def scan(args):
         return scan_files(root, project, project)
     if args.base.startswith("-"):
         raise ScanError("--base is not a commit")
+    if args.pushed:
+        args.base = pushed_base(root)
     try:
         base = os.fsdecode(git(root, "rev-parse", "--verify", "--quiet", args.base + "^{commit}"))
     except ScanError:
@@ -231,7 +265,10 @@ def scan(args):
 def main(argv):
     parser = argparse.ArgumentParser(description="Look for leaked secrets and open Firebase rules.")
     parser.add_argument("--mode", choices=("diff", "full", "history"), default="diff")
-    parser.add_argument("--base", default="HEAD", help="diff mode: compare with this commit")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--base", default="HEAD", help="diff mode: compare with this commit")
+    start.add_argument("--pushed", action="store_true",
+                       help="diff mode: check the feature that was just pushed")
     parser.add_argument("--root", default=".", help="project directory (default: current)")
     parser.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args(argv)
@@ -248,6 +285,8 @@ def main(argv):
     else:
         for item in findings:
             print(printable("%(severity)-8s %(rule)s  %(path)s:%(line)s  %(message)s" % item))
+        if args.pushed and args.mode == "diff":
+            print("compared with %s" % args.base)
         print("%s scan: %d finding(s)" % (args.mode, len(findings)))
     for message in errors:
         print(printable("error: %s" % message), file=sys.stderr)

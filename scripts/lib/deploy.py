@@ -2,11 +2,12 @@
 
 Standard library only. Run with python -I.
 
-  deploy.py SOURCE TARGET [--dry-run]
+  deploy.py SOURCE TARGET [--dry-run] [--guard-on | --guard-off]
 
 Plans every write first. If one file is in the way, nothing is written. A
 manifest records the SHA-256 of each deployed file, so a later run replaces
-only files nobody edited.
+only files nobody edited. The guard hook is registered only when asked for; with
+neither option, an update leaves it as it is.
 """
 
 import hashlib
@@ -117,6 +118,31 @@ def merged_settings(ours, theirs):
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def without_hook(ours, theirs):
+    """theirs with our hook entry removed, and nothing else changed."""
+    mine = load_json(ours, SETTINGS)["hooks"]["PreToolUse"]
+    data = load_json(theirs, SETTINGS)
+    drop = [dict(want, matcher=matcher) for want in mine for matcher in (want["matcher"],) + OLD_MATCHERS]
+    kept = [entry for entry in data["hooks"]["PreToolUse"] if entry not in drop]
+    if HOOK in json.dumps(kept):
+        raise DeployError("%s runs %s with other settings; remove that entry yourself" % (SETTINGS, HOOK))
+    data["hooks"]["PreToolUse"] = kept
+    if not kept:
+        del data["hooks"]["PreToolUse"]
+    if not data["hooks"]:
+        del data["hooks"]
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def wanted_settings(ours, theirs, guard):
+    """New settings.json bytes, or None to leave it. guard: True, False, or None to keep."""
+    hooks = load_json(theirs, SETTINGS).get("hooks") if theirs is not None else None
+    installed = isinstance(hooks, dict) and HOOK in json.dumps(hooks.get("PreToolUse"))
+    if guard or (guard is None and installed):
+        return ours if theirs is None else merged_settings(ours, theirs)
+    return without_hook(ours, theirs) if installed else None
+
+
 def appended(theirs, lines):
     text = (theirs or b"").decode("utf-8")
     have = {line.strip() for line in text.splitlines()}
@@ -130,7 +156,7 @@ def appended(theirs, lines):
     return (text + "\n".join(missing) + "\n").encode("utf-8")
 
 
-def plan(source, target):
+def plan(source, target, guard):
     """Return [(rel, bytes)] to write, or raise DeployError naming every problem."""
     old_raw = read(target, MANIFEST)
     old = load_manifest(old_raw)
@@ -150,8 +176,7 @@ def plan(source, target):
     if conflicts:
         raise DeployError("these files exist and are yours or were edited; move or rename them:\n  "
                           + "\n  ".join(conflicts))
-    settings, have = read(source, SETTINGS), read(target, SETTINGS)
-    new = settings if have is None else merged_settings(settings, have)
+    new = wanted_settings(read(source, SETTINGS), read(target, SETTINGS), guard)
     if new is not None:
         writes.append((SETTINGS, new))
     for rel, lines in APPEND.items():
@@ -183,13 +208,14 @@ def write(target, rel, data):
 
 def main(argv):
     flags = argv[2:]
-    if len(argv) < 2 or set(flags) - {"--dry-run"}:
+    if len(argv) < 2 or set(flags) - {"--dry-run", "--guard-on", "--guard-off"}:
         print("usage: see the docstring of deploy.py", file=sys.stderr)
         return 2
     source, target = argv[:2]
     dry = "--dry-run" in flags
+    guard = True if "--guard-on" in flags else False if "--guard-off" in flags else None
     try:
-        writes = plan(source, target)
+        writes = plan(source, target, guard)
         for rel, data in writes:
             if not dry:
                 write(target, rel, data)

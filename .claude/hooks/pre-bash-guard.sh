@@ -893,7 +893,7 @@ check_names() {
   local name
   while IFS= read -r -d '' name; do
     if [[ -n "$name" ]] && blocked_name "$name"; then
-      deny "$2 would add $name, a file that must stay out of git (.env, .env.*, *.env, *.pem, *.key)"
+      deny "$2 would add $name, a file that must stay out of git (.env, .env.*, *.env, *.pem, *.key). Files like this often hold passwords. Add it to .gitignore"
     fi
   done < "$1"
 }
@@ -902,7 +902,7 @@ report_hit() {
   local rule where
   [[ -n "$2" ]] || return 0
   IFS=$'\t' read -r rule where <<< "$2"
-  deny "$1 would add a value matching secret rule $rule in $where (value not shown)"
+  deny "$1 would add a value matching secret rule $rule in $where (value not shown). Anyone who can see the repo could use it. Move it to an env file that git ignores, and replace the key if it was ever shared"
 }
 
 # check_git KIND DIR: KIND is commit, push, or untracked (a git add before a commit).
@@ -1071,6 +1071,6 @@ while (( i < last )); do
 done
 # Last, so that a deny for any other part of the command wins.
 if [[ -n "$ask" ]]; then
-  decide ask "$ask can change a live database or its access rules. Check which project it targets, and that a backup exists, before you approve"
+  decide ask "This command can delete or change data in a live database, or change who can reach it: $ask. There may be no undo. Approve only if you know which database it targets and you have a backup"
 fi
 exit 0

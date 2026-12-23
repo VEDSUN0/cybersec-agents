@@ -142,8 +142,9 @@ def check_agent(path):
                          % (len(description), MAX_DESCRIPTION))
     if "\n" in description:
         raise ValueError("description must be one line")
-    if "proactively" not in description.lower():
-        raise ValueError("description must say when to use the agent proactively")
+    # Claude starts an agent on its own when the description invites it to.
+    if "Use only when" not in description or "proactively" in description.lower():
+        raise ValueError("description must say to use the agent only when the user asks")
     got_tools = [tool.strip() for tool in meta["tools"].split(",")]
     if any(not tool for tool in got_tools) or len(set(got_tools)) != len(got_tools):
         raise ValueError("tools must be a comma-separated list with no empty or repeated entry")
@@ -270,8 +271,8 @@ mutated() {
 long_description() {
   local pad
   pad="$(printf '%0250d' 0)"
-  mutated appsec-scanner.md "s/^description: .*/description: Use proactively $pad/" \
-    "appsec-scanner.md: description is 266 characters, must be under 250"
+  mutated appsec-scanner.md "s/^description: .*/description: Use only when $pad/" \
+    "appsec-scanner.md: description is 264 characters, must be under 250"
 }
 
 secret_in_body() {
@@ -307,11 +308,44 @@ rules_and_skill_wired() {
   grep -qx 'context: fork' "$skill" || fail "the skill does not run in a subagent"
 }
 
+# Nothing starts by itself, and /security-fix cannot edit a file without a prompt.
+skills_ask_first() {
+  "$PY" -I -c '
+import json, subprocess, sys, yaml
+for path in sys.argv[1:]:
+    head = open(path, encoding="utf-8").read().split("\n---\n")[0][4:]
+    meta = yaml.safe_load(head)
+    assert meta.get("disable-model-invocation") is True, path + ": Claude can start it"
+entries = meta["hooks"]["PreToolUse"]
+for tool in ("Edit", "Write", "NotebookEdit"):
+    hooks = [h for e in entries if tool in e["matcher"].split("|") for h in e["hooks"]]
+    assert hooks and not any(h.get("once") for h in hooks), "no prompt before " + tool
+    out = json.loads(subprocess.run(["bash", "-c", hooks[0]["command"]], check=True, capture_output=True).stdout)
+    assert out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
+' "$REPO/.claude/skills/security-check/SKILL.md" "$REPO/.claude/skills/security-fix/SKILL.md"
+}
+
+# An entry that names only a rule would hide that rule in every file.
+known_safe_needs_rule_and_file() {
+  "$PY" -I -c '
+import re, sys, yaml
+fields = {"id", "rule", "file", "reason", "approved_by", "expires_on"}
+example, rules = (open(p, encoding="utf-8").read() for p in sys.argv[1:])
+for entry in yaml.safe_load(example)["entries"]:
+    assert set(entry) == fields, entry
+line = next(l for l in rules.splitlines() if "needs all" in l)
+assert set(re.findall("\x60([a-z_]+)\x60", line)) == fields, line
+' "$REPO/known-safe.example.yaml" "$REPO/.claude/security-rules.md"
+}
+
 usage_error() {
   validate "$T/no-such-dir"
   [[ "$RC" == 2 ]] || fail "exit code $RC, want 2"
 }
 
+run_test "skills run only when typed, and /security-fix asks before each edit" skills_ask_first
+run_test "a known-safe entry names both a rule and a file" known_safe_needs_rule_and_file
 run_test "the seven repo agents are valid" repo_agents_valid
 run_test "agents checked out with CRLF line endings are valid" crlf_agents_valid
 run_test "rejects a file without frontmatter" mutated security-lead.md '1d' \
@@ -331,8 +365,8 @@ run_test "rejects a name that does not match the file name" mutated dast-staging
 run_test "rejects an agent that sets its own model" mutated widget-ai-auditor.md '/^tools: /a\
 model: opus' "widget-ai-auditor.md: model is set, but the user chooses the model"
 run_test "rejects a description over 250 characters" long_description
-run_test "rejects a description that is not proactive" mutated dast-staging.md \
-  's/^description: .*/description: Runs staging scans./' "must say when to use the agent proactively"
+run_test "rejects a description that lets Claude start the agent" mutated dast-staging.md \
+  's/^description: .*/description: Use proactively for staging scans./' "only when the user asks"
 run_test "rejects a tool the agent may not have" mutated auth-logic-auditor.md \
   's/^tools: .*/tools: Read, Grep, Glob, Write/' "auth-logic-auditor.md: tools are Read, Grep, Glob, Write"
 run_test "rejects a repeated tool" mutated dast-staging.md 's/^tools: .*/tools: Read, Bash, Bash/' \

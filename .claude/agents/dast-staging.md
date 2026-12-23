@@ -1,6 +1,6 @@
 ---
 name: dast-staging
-description: DAST agent for the staging URL only. Use proactively when the user asks for staging, DAST, or live testing. Checks security headers, CORS, exposed files, cookies, and rate limits with a few bounded requests.
+description: DAST agent for the staging URL only. Use only when the user asks for staging, DAST, or live testing. Checks security headers, CORS, exposed files, cookies, and rate limits with a few bounded requests.
 tools: Read, Bash
 ---
 

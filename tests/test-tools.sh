@@ -197,6 +197,41 @@ diff_sees_only_changes() {
   found "github-token:HIGH:2" --mode diff --base HEAD~1
 }
 
+push_file() {
+  printf '%s\n' "$TOKEN" > "$T/proj/$1"
+  git -C "$T/proj" add -A
+  commit -m "$1"
+  git -C "$T/proj" push -q "${@:2}" 2> /dev/null
+}
+
+# --pushed covers the whole feature branch, or the last push to the default branch.
+pushed_feature() {
+  git init -q -b main "$T/proj"
+  scan --pushed
+  expect_rc 2
+  git init -q --bare "$T/origin.git"
+  git -C "$T/proj" remote add origin "$T/origin.git"
+  push_file old.txt -u origin main
+  scan --pushed
+  expect_rc 2
+  grep -q -- '--mode full' "$T/err" || fail "stderr: $(< "$T/err")"
+  push_file two.txt
+  found "github-token:HIGH:1" --pushed
+  grep -q '"path": "two.txt"' "$T/out" || fail "out: $(< "$T/out")"
+  git -C "$T/proj" checkout -q -b feature
+  push_file f1.txt origin feature
+  push_file f2.txt origin feature
+  found "github-token:HIGH:1 github-token:HIGH:1" --pushed
+  ! grep -q 'two.txt' "$T/out" || fail "a file from main was reported"
+  # A merge that was pushed to main still counts as the feature.
+  git -C "$T/proj" checkout -q main
+  git -C "$T/proj" merge -q feature
+  git -C "$T/proj" push -q
+  found "github-token:HIGH:1 github-token:HIGH:1" --pushed
+  scan --pushed --base HEAD
+  expect_rc 2
+}
+
 ignored_files_are_skipped() {
   printf '.env\n' > "$T/proj/.gitignore"
   printf '%s\n' "$TOKEN" > "$T/proj/.env"
@@ -375,7 +410,61 @@ setup_answers() {
 
 # --- deploy.sh --------------------------------------------------------------
 
-deploy() { run bash "$REPO/scripts/deploy.sh" --target "$T/proj" "$@"; }
+deploy() { run bash "$REPO/scripts/deploy.sh" --target "$T/proj" --non-interactive --guard on "$@"; }
+
+# answer ANSWERS [ARG...]: deploy with its questions answered on stdin.
+answer() {
+  local answers="$1"
+  shift
+  RC=0
+  printf '%b' "$answers" | bash "$REPO/scripts/deploy.sh" --target "$T/proj" "$@" > "$T/out" 2> "$T/err" || RC=$?
+}
+guard_is() {
+  local got=off
+  if grep -qs 'pre-bash-guard.sh' "$T/proj/.claude/settings.json"; then got=on; fi
+  [[ "$got" == "$1" ]] || fail "the guard is $got, want $1"
+}
+
+# The first question is the guard, the second is whether to write the listed files.
+deploy_asks() {
+  answer 'y\nn\n'
+  expect_rc 0
+  grep -q 'The guard' "$T/err" || fail "the guard is not explained: $(< "$T/err")"
+  grep -q 'would write scripts/setup.sh' "$T/out" || fail "the changes are not listed"
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "files were written after a no"
+  answer '\n\n'
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "files were written without a yes"
+  answer 'y\n'
+  expect_rc 1
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "files were written with no answer"
+  answer '\ny\n'
+  expect_rc 0
+  [[ -f "$T/proj/scripts/setup.sh" ]] || fail "nothing was written after a yes"
+  guard_is off
+  answer 'y\ny\n'
+  guard_is on
+}
+
+deploy_guard_choice() {
+  run bash "$REPO/scripts/deploy.sh" --target "$T/proj" --non-interactive
+  expect_rc 0
+  guard_is off
+  project_file .claude/settings.json '{"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Write", "hooks": []}]}}'
+  deploy
+  guard_is on
+  # An update keeps the choice.
+  run bash "$REPO/scripts/deploy.sh" --target "$T/proj" --non-interactive
+  guard_is on
+  deploy --guard off
+  expect_rc 0
+  guard_is off
+  "$PY" -I -c '
+import json, sys
+assert json.load(open(sys.argv[1])) == {"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Write", "hooks": []}]}}
+' "$T/proj/.claude/settings.json" || fail "settings: $(< "$T/proj/.claude/settings.json")"
+  deploy --guard maybe
+  expect_rc 2
+}
 tree_hash() { (cd -- "$T/proj" && find . -type f -exec sha256sum {} + | sort | sha256sum); }
 
 deploy_fresh() {
@@ -659,6 +748,7 @@ if [[ "${OSTYPE:-}" == linux* ]]; then
 fi
 run_test "history sees a file that .gitattributes hides from diffs" history_ignores_attributes
 run_test "diff mode reports only changed files" diff_sees_only_changes
+run_test "--pushed checks the feature that was just pushed" pushed_feature
 run_test "files git ignores are skipped, and an env file it does not ignore is reported" ignored_files_are_skipped
 run_test "history finds a secret that was deleted" history_finds_a_deleted_secret
 run_test "history refuses a shallow clone" history_refuses_shallow
@@ -699,6 +789,8 @@ run_test "setup asks again when staging is a production host" setup_answers \
 run_test "setup refuses a staging URL when no production domain is listed" setup_needs_production
 run_test "setup turns on database and firebase_gcp when it finds their files" setup_detects_modules
 
+run_test "deploy asks about the guard, lists the changes, and writes only after a yes" deploy_asks
+run_test "deploy turns the guard on and off and keeps the choice" deploy_guard_choice
 run_test "deploy to an empty project works and a second run changes nothing" deploy_fresh
 run_test "deploy copies every agent, hook, skill, script, and doc" deploy_is_complete
 run_test "deploy adds to settings.json and .gitignore and keeps what was there" deploy_merges
