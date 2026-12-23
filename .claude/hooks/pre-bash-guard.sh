@@ -98,7 +98,8 @@ DB_ALIASES = {"firebase-tools": "firebase"}
 # These work on the local database unless one of the options is there.
 DB_LOCAL = {("supabase", "db", "reset"): ("--linked", "--db-url"),
             ("supabase", "migration", "up"): ("--linked", "--db-url")}
-DB_HARMLESS = frozenset(("--dry-run", "--local", "--help", "-h"))
+# Options that keep a command from changing a live database. "--dry-run=false" is not one.
+DB_HARMLESS = {"firebase": ("--dry-run",), "supabase": ("--dry-run", "--local")}
 FIREBASE_DATA = frozenset(("firestore", "database", "storage", "dataconnect"))
 SQL_CLIENTS = frozenset(("psql", "mysql", "mariadb"))
 SQL_CHANGE = re.compile(r"\b(?:drop|truncate|delete\s+from)\s+[\w\"\[]", re.I)
@@ -419,9 +420,10 @@ def database_change(argv, body):
     if name in SQL_CLIENTS:
         found = SQL_CHANGE.search("\n".join(args + [body or ""]))
         return name + " with DROP, TRUNCATE, or DELETE" if found else None
-    flags = {a.split("=", 1)[0] for a in args}
-    if flags & DB_HARMLESS:
+    options = args[:args.index("--")] if "--" in args else args
+    if any(a in ("--help", "-h") + DB_HARMLESS.get(name, ()) for a in options):
         return None
+    flags = {a.split("=", 1)[0] for a in args}
     for words in DB_CHANGES:
         rest = iter(args)
         if words[0] != name or not all(word in rest for word in words[1:]):
