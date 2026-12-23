@@ -20,7 +20,7 @@ entries:
     expires_on: "2027-06-30"
 
   - id: "KS-0002"
-    rule_or_file: "semgrep:javascript.lang.security.audit.unsafe-formatstring"
+    rule_or_file: "assigned-secret"
     reason: "Format string is a constant in src/log.ts; no user input reaches it."
     approved_by: "security-lead"
     expires_on: "2027-03-31"

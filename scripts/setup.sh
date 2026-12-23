@@ -34,6 +34,15 @@ readonly MODULE_TABLE=(
   "realtime_voice:ephemeral session and audio retention checks"
   "embeddable_widget:frame-ancestors, origin, and postMessage checks"
   "server_side_url_fetcher:SSRF checks"
+  "database:database access rules, permissions, migrations, and backup checks"
+  "firebase_gcp:Firebase, Cloud Run, container, and Google Cloud IAM checks"
+)
+# module_id:file glob. A match turns the module on by default.
+readonly MODULE_FILES=(
+  "database:firestore.rules" "database:database.rules.json" "database:schema.prisma"
+  "database:*.sql"
+  "firebase_gcp:firebase.json" "firebase_gcp:.firebaserc" "firebase_gcp:cloudbuild.yaml"
+  "firebase_gcp:cloudbuild.yml"
 )
 readonly SECURITY_HEADERS=(
   Content-Security-Policy Strict-Transport-Security X-Content-Type-Options
@@ -109,17 +118,33 @@ parse_args() {
   target="$(cd -- "$target" && pwd -P)"
 }
 
-detect_stacks() {
-  local row id glob hit seen=" " prune=() dir
+# has_file GLOB: set hit to the first match near the top of the target, or "".
+hit=""
+has_file() {
+  local prune=() dir
   for dir in "${PRUNE_DIRS[@]}"; do prune+=(-o -name "$dir"); done
   prune=("${prune[@]:1}")
+  hit="$(find "$target" -mindepth 1 -maxdepth 4 -type d \( "${prune[@]}" \) -prune \
+    -o -type f -name "$1" -print -quit)" || die "file detection failed under $target"
+  [[ -n "$hit" ]]
+}
+
+# module_default ID: print y when a file of that module exists, else n.
+module_default() {
+  local row
+  for row in "${MODULE_FILES[@]}"; do
+    if [[ "${row%%:*}" == "$1" ]] && has_file "${row#*:}"; then printf 'y'; return 0; fi
+  done
+  printf 'n'
+}
+
+detect_stacks() {
+  local row id glob seen=" "
   for row in "${STACK_TABLE[@]}"; do
     id="${row%%:*}"
     glob="${row#*:}"
     [[ "$seen" == *" $id "* ]] && continue
-    hit="$(find "$target" -mindepth 1 -maxdepth 4 -type d \( "${prune[@]}" \) -prune \
-      -o -type f -name "$glob" -print -quit)" || die "stack detection failed under $target"
-    if [[ -n "$hit" ]]; then
+    if has_file "$glob"; then
       stacks+=("$id")
       seen+="$id "
     fi
@@ -194,7 +219,7 @@ ask() {
 }
 
 collect_answers() {
-  local default_name row
+  local default_name row answer hint
   default_name="${target##*/}"
   if (( interactive == 1 )); then
     printf 'Detected stacks: %s\n' "$(stack_summary)" >&2
@@ -207,7 +232,10 @@ collect_answers() {
   ask "Staging URL for active tests, https:// or http://localhost (blank for none)" "" parse_staging
   ask "Auth type ($(join_list "${AUTH_TYPES[@]}")) [none]" "none" parse_auth
   for row in "${MODULE_TABLE[@]}"; do
-    ask "Enable ${row%%:*} (${row#*:})? [y/N]" "n" parse_yes_no
+    answer="$(module_default "${row%%:*}")"
+    hint="y/N"
+    if [[ "$answer" == "y" ]]; then hint="Y/n"; fi
+    ask "Enable ${row%%:*} (${row#*:})? [$hint]" "$answer" parse_yes_no
     module_values+=("$yes_no")
   done
 }

@@ -12,7 +12,7 @@ project:
   # Display name used in report headers.
   name: "example-app"
 
-  # Tech stacks found in the repo. run-scans.sh picks semgrep rule packs
+  # Tech stacks found in the repo. The agents use it
   # from this list (for example p/golang for go).
   # Allowed ids: js_ts, python, go, dotnet, ruby, docker, terraform.
   detected_stacks:
@@ -101,6 +101,16 @@ modules:
   # Server fetches user-supplied URLs: SSRF checks (internal IP and metadata
   # endpoint blocking, redirect handling, DNS rebinding).
   server_side_url_fetcher: false
+
+  # Database: Firestore, Realtime Database, and Storage rules, SQL
+  # permissions, migrations, encryption, backups. Runs first in a full review.
+  # setup.sh turns this on when it finds rules, schema, or .sql files.
+  database: false
+
+  # Firebase and Google Cloud: Hosting headers, Cloud Run access, IAM,
+  # containers, Secret Manager. setup.sh turns this on when it finds
+  # firebase.json, .firebaserc, or a cloudbuild file.
+  firebase_gcp: false
 
 # ---------------------------------------------------------------------------
 # privacy_invariants: data that must never leave the app in logs or
