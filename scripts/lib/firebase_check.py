@@ -190,7 +190,7 @@ def check_hosting(config, path):
     for site in as_objects(config.get("hosting")):
         headers = {}
         for entry in as_objects(site.get("headers")):
-            if entry.get("source", entry.get("regex")) not in SITE_WIDE:
+            if str(entry.get("source", entry.get("regex"))) not in SITE_WIDE:
                 continue
             for header in as_objects(entry.get("headers")):
                 headers[str(header.get("key", "")).lower()] = str(header.get("value", "")).lower()
@@ -232,7 +232,10 @@ def check_config(text, path):
 
 def locate(root, path, config):
     """The full path of a rules file that a firebase.json names."""
-    full = os.path.realpath(os.path.join(root, path))
+    try:
+        full = os.path.realpath(os.path.join(root, path))
+    except ValueError:  # a NUL, or text that cannot be a file name
+        raise CheckError("%s: names a rules file with an invalid path" % config)
     if not full.startswith(os.path.join(os.path.realpath(root), "")):
         raise CheckError("%s: names a rules file outside the project: %s" % (config, path))
     if not os.path.isfile(full):

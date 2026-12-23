@@ -122,6 +122,8 @@ def appended(theirs, lines):
     missing = [line for line in lines if line not in have]
     if not missing:
         return None
+    # The last match wins in .gitignore, so an exception must follow the lines added here.
+    missing = [line for line in lines if line in missing or line.startswith("!")]
     if text and not text.endswith("\n"):
         text += "\n"
     return (text + "\n".join(missing) + "\n").encode("utf-8")

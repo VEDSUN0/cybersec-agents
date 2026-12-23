@@ -382,6 +382,18 @@ assert "pre-bash-guard.sh" in hooks[1]["hooks"][0]["command"]
     || fail ".gitignore: $(< "$T/proj/.gitignore")"
 }
 
+# In .gitignore the last match wins, so .env.* must not land after !.env.example.
+deploy_keeps_env_example() {
+  git init -q "$T/proj"
+  printf '%s\n' '.env' '!.env.example' > "$T/proj/.gitignore"
+  deploy
+  expect_rc 0
+  git -C "$T/proj" check-ignore -q .env.production || fail ".env.production is not ignored"
+  ! git -C "$T/proj" check-ignore -q .env.example || fail ".env.example is ignored"
+  deploy
+  grep -qx 'already up to date' "$T/out" || fail "second run: $(< "$T/out")"
+}
+
 # An earlier version registered the hook without the Monitor tool.
 deploy_updates_matcher() {
   mkdir -- "$T/proj/.claude"
@@ -514,6 +526,12 @@ run_test "firebase: a condition nested too deep is an error, not a crash" unread
   "service cloud.firestore { match /a/{id} { allow write: if $(printf '!(%.0s' {1..3000})true$(printf ')%.0s' {1..3000}); } }"
 run_test "hosting: headers on one path do not cover the site" hosting "hosting-headers:LOW:1" \
   '{"hosting": {"public": "dist", "headers": [{"source": "/admin/**", "headers": [{"key": "Content-Security-Policy", "value": "frame-ancestors none"}, {"key": "X-Content-Type-Options", "value": "nosniff"}]}]}}'
+run_test "hosting: a source that is not text is not site-wide" hosting "hosting-headers:LOW:1" \
+  '{"hosting": {"public": "dist", "headers": [{"source": ["**"], "headers": []}]}}'
+for bad_path in 'a\u0000b' '\ud800'; do
+  run_test "firebase: a rules path that cannot be a file name is an error: $bad_path" unreadable firebase.json \
+    "{\"firestore\": {\"rules\": \"$bad_path\"}}"
+done
 run_test "secret: a Supabase service_role key is found" supabase_jwt "supabase-service-key:HIGH:1" supabase service_role
 run_test "secret: a Supabase anon key passes" supabase_jwt "" supabase anon
 run_test "secret: the public key of a local Supabase passes" supabase_jwt "" supabase-demo service_role
@@ -576,6 +594,7 @@ run_test "setup turns on database and firebase_gcp when it finds their files" se
 run_test "deploy to an empty project works and a second run changes nothing" deploy_fresh
 run_test "deploy copies every agent, hook, skill, script, and doc" deploy_is_complete
 run_test "deploy adds to settings.json and .gitignore and keeps what was there" deploy_merges
+run_test "deploy does not make git ignore .env.example" deploy_keeps_env_example
 run_test "deploy updates the hook entry of an earlier version" deploy_updates_matcher
 run_test "deploy stops at a file the project already has" blocked \
   'mkdir scripts && echo mine > scripts/setup.sh' "scripts/setup.sh"

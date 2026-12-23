@@ -24,7 +24,7 @@ readonly STACK_TABLE=(
   "docker:docker-compose*.yaml" "docker:compose.yml" "docker:compose.yaml"
   "terraform:*.tf"
 )
-readonly PRUNE_DIRS=(.git node_modules vendor .venv venv dist build .terraform .security-reports)
+readonly PRUNE_DIRS=(.git node_modules vendor .venv venv dist build .terraform)
 
 # module_id:what it turns on
 readonly MODULE_TABLE=(
