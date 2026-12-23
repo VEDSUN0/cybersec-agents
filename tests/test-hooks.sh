@@ -233,6 +233,21 @@ fake_aws_key() {
 
 # --- runner -----------------------------------------------------------------
 
+# untracked_key_denied CWD COMMAND: an untracked file in sub/ holds a token, and
+# COMMAND, run from proj/CWD, adds and commits it.
+untracked_key_denied() {
+  local key
+  key="ghp_$(printf 'a%.0s' {1..36})"
+  make_fixture
+  printf '%s\n' "security-config.yaml" >> "$T/proj/.git/info/exclude"
+  mkdir -p -- "$T/proj/sub" "$T/proj/other"
+  printf '%s\n' "$key" > "$T/proj/sub/leak.txt"
+  payload "$2" "$T/proj/$1"
+  run_hook
+  expect_deny "sub/leak.txt" "github-token"
+  expect_not_echoed "$key"
+}
+
 # run_test NAME FUNCTION [ARG...]
 run_test() {
   local name="$1" rc
@@ -522,6 +537,17 @@ run_test "push: a clean unpushed commit is allowed and gitleaks runs with --reda
 run_test "push: a commit on a detached HEAD that adds .env is denied" push_detached_denied
 run_test "commit: git add -f and git commit in one command is denied" hook_case example deny \
   "git add -f .env && git commit -m x" "git add --force"
+run_test "commit: git add in a subdirectory, then a commit from the root, is denied" \
+  untracked_key_denied . "cd sub && git add leak.txt && cd .. && git commit -m x"
+run_test "commit: git -C sub add, then a commit from the root, is denied" \
+  untracked_key_denied . "git -C sub add leak.txt && git commit -m x"
+run_test "commit: git add -A from another subdirectory is denied" \
+  untracked_key_denied other "git add -A && git commit -m x"
+run_test "commit: git add of a parent path is denied" \
+  untracked_key_denied other "git add ../sub/leak.txt && git commit -m x"
+# shellcheck disable=SC2016  # $D is meant literally
+run_test "commit: git add in a directory the hook cannot resolve is denied" hook_case example deny \
+  'git -C "$D" add x && git commit -m x' "which directory git add runs in"
 run_test "commit: a gitleaks leak is denied without echoing the secret" gitleaks_leak_denied
 run_test "commit: gitleaks exiting 1 is denied" gitleaks_error_denied
 

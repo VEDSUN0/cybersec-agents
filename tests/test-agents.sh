@@ -48,9 +48,11 @@ import yaml
 # name -> (model, tools). Least privilege: no agent may write or edit files.
 EXPECTED = {
     "security-lead": ("opus", ["Agent", "Read", "Grep", "Glob", "Bash"]),
+    "database-auditor": ("opus", ["Read", "Grep", "Glob"]),
+    "cloud-auditor": ("sonnet", ["Read", "Grep", "Glob"]),
     "appsec-scanner": ("sonnet", ["Read", "Grep", "Glob", "Bash"]),
     "auth-logic-auditor": ("opus", ["Read", "Grep", "Glob"]),
-    "widget-ai-auditor": ("sonnet", ["Read", "Grep", "Glob", "Bash"]),
+    "widget-ai-auditor": ("sonnet", ["Read", "Grep", "Glob"]),
     "dast-staging": ("sonnet", ["Read", "Bash"]),
 }
 MODELS = ("opus", "sonnet")
@@ -249,8 +251,8 @@ repo_agents_valid() {
   validate "$AGENTS_DIR"
   [[ "$RC" == 0 ]] || fail "exit code $RC; stderr: $(< "$T/err")"
   count="$(find "$AGENTS_DIR" -maxdepth 1 -name '*.md' | wc -l)"
-  [[ "$count" -eq 5 ]] || fail "found $count agent files, want 5"
-  grep -qx 'ok: 5 agents' "$T/out" || fail "unexpected output: $(< "$T/out")"
+  [[ "$count" -eq 7 ]] || fail "found $count agent files, want 7"
+  grep -qx 'ok: 7 agents' "$T/out" || fail "unexpected output: $(< "$T/out")"
 }
 
 crlf_agents_valid() {
@@ -295,12 +297,25 @@ extra_agent() {
   expect_rejected "$T/agents" "dast-prod.md: unexpected agent: dast-prod"
 }
 
+# Every agent must point at the rules file that deploy.sh ships, and the
+# /security-check skill must run an agent that exists.
+rules_and_skill_wired() {
+  local file skill="$REPO/.claude/skills/security-check/SKILL.md"
+  [[ -s "$REPO/.claude/security-rules.md" ]] || fail "no security-rules.md"
+  grep -qxF '@.claude/security-rules.md' "$REPO/CLAUDE.md" || fail "CLAUDE.md does not import the rules"
+  for file in "$AGENTS_DIR"/*.md; do
+    grep -qF '.claude/security-rules.md' "$file" || fail "$file does not name the rules file"
+  done
+  grep -qx 'agent: security-lead' "$skill" || fail "the skill does not run security-lead"
+  grep -qx 'context: fork' "$skill" || fail "the skill does not run in a subagent"
+}
+
 usage_error() {
   validate "$T/no-such-dir"
   [[ "$RC" == 2 ]] || fail "exit code $RC, want 2"
 }
 
-run_test "the five repo agents are valid" repo_agents_valid
+run_test "the seven repo agents are valid" repo_agents_valid
 run_test "agents checked out with CRLF line endings are valid" crlf_agents_valid
 run_test "rejects a file without frontmatter" mutated security-lead.md '1d' \
   "security-lead.md: file must start with a --- frontmatter line"
@@ -334,6 +349,7 @@ run_test "rejects placeholder text" mutated security-lead.md "\$a\\
 Fill in later: CHANGE_ME" "security-lead.md: placeholder text (marker)"
 run_test "rejects a missing agent" missing_agent
 run_test "rejects an agent the repo does not define" extra_agent
+run_test "every agent names the shared rules and the skill runs security-lead" rules_and_skill_wired
 run_test "exits 2 on a missing directory" usage_error
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"

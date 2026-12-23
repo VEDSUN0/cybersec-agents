@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# The globals set here (lib_reason, parsed_url, cfg_value, platform, PYTHON,
+# The globals set here (lib_reason, parsed_url, cfg_value, PYTHON,
 # ...) are this library's outputs, read by the scripts that source it.
 # shellcheck disable=SC2034
 # Shared helpers for scripts/*.sh. Source it; do not run it.
@@ -14,8 +14,6 @@ readonly URL_RE='^(https?)://([^/:]+)(:([0-9]{1,5}))?(/.*)?$'
 readonly PATH_RE='^/[A-Za-z0-9._~/-]*$'
 
 lib_reason=""
-platform=""
-arch=""
 parsed_url=""
 parsed_host=""
 cfg_kind=""
@@ -77,37 +75,6 @@ prod_match() {
     fi
   done
   return 1
-}
-
-# detect_platform: set platform to macos, wsl, linux, or windows-gitbash.
-# Returns 1 on any other kernel, leaving platform empty.
-detect_platform() {
-  local kernel version=""
-  platform=""
-  kernel="$(uname -s)"
-  case "$kernel" in
-    Darwin) platform=macos ;;
-    MINGW*|MSYS*|CYGWIN*) platform=windows-gitbash ;;
-    Linux)
-      if [[ -r /proc/version ]]; then version="$(lower "$(< /proc/version)")"; fi
-      if [[ "$version" == *microsoft* ]]; then platform=wsl; else platform=linux; fi
-      ;;
-    *)
-      lib_reason="unsupported platform: $kernel"
-      return 1
-      ;;
-  esac
-}
-
-# detect_arch: set arch to amd64 or arm64, or to empty when the CPU is neither.
-detect_arch() {
-  local machine
-  machine="$(uname -m)"
-  case "$machine" in
-    x86_64|amd64) arch=amd64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) arch="" ;;
-  esac
 }
 
 # parse_staging_url URL: on success set parsed_url and parsed_host.
@@ -270,13 +237,6 @@ config_scalar() {
 config_list() {
   cfg_read "$@"
   [[ "$cfg_kind" == "list" ]] || die "expected a list: $1: $2.$3" 2
-}
-
-# config_bool FILE SECTION KEY: set cfg_value to true or false.
-config_bool() {
-  config_scalar "$@"
-  [[ "$cfg_value" == "true" || "$cfg_value" == "false" ]] \
-    || die "expected true or false: $1: $2.$3" 2
 }
 
 # probe_python: set PYTHON to the first interpreter that can import json, or

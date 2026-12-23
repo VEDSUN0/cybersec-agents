@@ -1,0 +1,440 @@
+#!/usr/bin/env bash
+# Tests for the built-in scan, the staging guard, setup.sh, and deploy.sh.
+# No network, and nothing to install.
+set -euo pipefail
+export LC_ALL=C
+
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+readonly REPO
+SUITE_TMP="$(mktemp -d)"
+readonly SUITE_TMP
+trap 'rm -rf -- "$SUITE_TMP"' EXIT
+
+passed=0
+failed=0
+T=""
+RC=0
+PY=""
+for cand in python3 python; do
+  if "$cand" -I -c 'import json' > /dev/null 2>&1; then PY="$cand"; break; fi
+done
+[[ -n "$PY" ]] || { printf 'error: no working python on PATH\n' >&2; exit 1; }
+readonly PY
+
+fail() { printf 'assertion failed: %s\n' "$1" >&2; exit 1; }
+run() { RC=0; "$@" > "$T/out" 2> "$T/err" || RC=$?; }
+expect_rc() { [[ "$RC" == "$1" ]] || fail "exit $RC, want $1; stderr: $(< "$T/err")"; }
+
+run_test() {
+  local name="$1" rc
+  shift
+  T="$(mktemp -d "$SUITE_TMP/t.XXXXXX")"
+  mkdir -- "$T/proj"
+  set +e
+  (set -euo pipefail; cd -- "$T"; "$@") > "$T/test.log" 2>&1
+  rc=$?
+  set -e
+  if (( rc == 0 )); then
+    passed=$((passed + 1)); printf 'PASS %s\n' "$name"
+  else
+    failed=$((failed + 1)); printf 'FAIL %s\n' "$name"
+    tail -n 15 "$T/test.log" | sed 's/^/    /'
+  fi
+  rm -rf -- "$T"
+}
+
+# --- firebase scanner -------------------------------------------------------
+
+# scan ARG...: run the scan on $T/proj. JSON goes to $T/out.
+scan() { run "$PY" -I "$REPO/scripts/security_scan.py" --root "$T/proj" --json "$@"; }
+
+# found WANT [ARG...]: "RULE:SEVERITY:LINE ..." from a scan of $T/proj.
+found() {
+  local got want="$1"
+  shift
+  if (( $# == 0 )); then set -- --mode full; fi
+  if [[ ! -d "$T/proj/.git" ]]; then git init -q "$T/proj"; fi
+  scan "$@"
+  case "$want" in *CRITICAL*|*HIGH*) expect_rc 1 ;; *) expect_rc 0 ;; esac
+  got="$("$PY" -I -c '
+import json, sys
+print(" ".join(sorted("%(rule)s:%(severity)s:%(line)s" % f for f in json.load(open(sys.argv[1]))["findings"])))
+' "$T/out")"
+  want="$(tr ' ' '\n' <<< "$want" | sort | tr '\n' ' ')"
+  [[ "$got" == "${want% }" ]] || fail "findings: $got, want: $want"
+}
+
+# firestore WANT RULE_LINES...: the rule starts on line 4.
+firestore() {
+  local want="$1"
+  shift
+  {
+    printf '%s\n' 'rules_version = "2";' 'service cloud.firestore {' ' match /databases/{db}/documents {'
+    printf '%s\n' "$@" ' }' '}'
+  } > "$T/proj/firestore.rules"
+  found "$want"
+}
+
+rtdb() {
+  printf '%s\n' "$2" > "$T/proj/database.rules.json"
+  found "$1"
+}
+
+hosting() {
+  printf '%s\n' "$2" > "$T/proj/firebase.json"
+  found "$1"
+}
+
+rtdb_named_in_config() {
+  printf '%s\n' '{"database": {"rules": "db/my-rules.json"}}' > "$T/proj/firebase.json"
+  mkdir -- "$T/proj/db"
+  printf '%s\n' '{"rules": {".write": true}}' > "$T/proj/db/my-rules.json"
+  found "public-write:CRITICAL:1"
+}
+
+unreadable() {
+  printf '%s\n' "$2" > "$T/proj/$1"
+  git init -q "$T/proj"
+  scan --mode full
+  expect_rc 2
+  [[ ! -s "$T/out" ]] || fail "findings were printed"
+}
+
+# --- secrets ----------------------------------------------------------------
+
+TOKEN="ghp_$(printf 'a%.0s' {1..36})"
+readonly TOKEN
+
+commit() { git -C "$T/proj" -c user.name=t -c user.email=t@example.invalid commit -q "$@"; }
+
+# secret WANT TEXT [FILE]: TEXT on line 2 of an untracked file.
+secret() {
+  printf '%s\n' first "$2" > "$T/proj/${3:-app.js}"
+  found "$1"
+  ! grep -qF -- "$2" "$T/out" || fail "the value was printed"
+}
+
+diff_sees_only_changes() {
+  git init -q "$T/proj"
+  printf '%s\n' "$TOKEN" > "$T/proj/old.txt"
+  printf 'x\n' > "$T/proj/same.txt"
+  git -C "$T/proj" add -A
+  commit -m one
+  found "" --mode diff
+  printf '%s\n' x "$TOKEN" > "$T/proj/same.txt"
+  found "github-token:HIGH:2" --mode diff
+  git -C "$T/proj" add -A
+  commit -m two
+  found "" --mode diff
+  found "github-token:HIGH:2" --mode diff --base HEAD~1
+}
+
+ignored_files_are_skipped() {
+  printf '.env\n' > "$T/proj/.gitignore"
+  printf '%s\n' "$TOKEN" > "$T/proj/.env"
+  found ""
+  : > "$T/proj/.gitignore"
+  found "secret-file:HIGH:0 github-token:HIGH:1"
+}
+
+history_finds_a_deleted_secret() {
+  git init -q "$T/proj"
+  printf '%s\n' "$TOKEN" > "$T/proj/a.txt"
+  git -C "$T/proj" add -A
+  commit -m one
+  git -C "$T/proj" rm -q a.txt
+  commit -m two
+  found "" --mode full
+  found "github-token:HIGH:0" --mode history
+  ! grep -qF -- "$TOKEN" "$T/out" || fail "the value was printed"
+}
+
+history_refuses_shallow() {
+  git init -q "$T/full"
+  local n
+  for n in one two; do
+    git -C "$T/full" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "$n"
+  done
+  git clone -q --depth 1 "file://$T/full" "$T/shallow"
+  run "$PY" -I "$REPO/scripts/security_scan.py" --root "$T/shallow" --mode history
+  expect_rc 2
+  grep -q 'fetch --unshallow' "$T/err" || fail "stderr: $(< "$T/err")"
+}
+
+scan_errors() {
+  scan
+  expect_rc 2
+  git init -q "$T/proj"
+  scan --base=--output=x
+  expect_rc 2
+}
+
+# The commit guard and the scan must agree on what a secret looks like.
+rules_match_hook() {
+  "$PY" -I -c '
+import re, sys
+hook, scan = (open(p, encoding="utf-8").read() for p in sys.argv[1:])
+rules = re.findall(r"\(\"([a-z-]+)\", (r\".*\")\),", hook[hook.index("RULES = tuple"):])
+assert len(rules) == 8, len(rules)
+for name, pattern in rules:
+    assert re.search(re.escape("(\"%s\", " % name) + r"\"\w+\", " + re.escape(pattern), scan), name
+' "$REPO/.claude/hooks/pre-bash-guard.sh" "$REPO/scripts/security_scan.py"
+}
+
+# --- staging guard ----------------------------------------------------------
+
+# guard WANT_RC STAGING_URL PROD_FLOW_LIST
+guard() {
+  printf '%s\n' 'project:' "  production_domains: $3" "  staging_url: \"$2\"" > "$T/c.yaml"
+  run bash "$REPO/scripts/staging-guard.sh" "$T/c.yaml"
+  expect_rc "$1"
+  if [[ "$1" == 0 ]]; then
+    [[ "$(< "$T/out")" == "$2" ]] || fail "printed: $(< "$T/out")"
+  else
+    grep -q '^error: ' "$T/err" || fail "no error line"
+    [[ ! -s "$T/out" ]] || fail "a URL was printed"
+  fi
+}
+
+# A list item under a key that already has a value is malformed. Reading
+# production_domains as [] here would allow production.
+guard_malformed_config() {
+  printf '%s\n' 'project:' '  production_domains: []' '    - "example.com"' \
+    '  staging_url: "https://example.com"' > "$T/c.yaml"
+  run bash "$REPO/scripts/staging-guard.sh" "$T/c.yaml"
+  expect_rc 2
+  run bash "$REPO/scripts/staging-guard.sh" "$T/no-such-file"
+  expect_rc 2
+}
+
+# --- setup.sh module detection ----------------------------------------------
+
+setup_detects_modules() {
+  printf '{}\n' > "$T/proj/firebase.json"
+  printf 'x\n' > "$T/proj/firestore.rules"
+  run bash "$REPO/scripts/setup.sh" --non-interactive --target "$T/proj"
+  expect_rc 0
+  grep -qx '  database: true' "$T/proj/security-config.yaml" || fail "database is off"
+  grep -qx '  firebase_gcp: true' "$T/proj/security-config.yaml" || fail "firebase_gcp is off"
+  run bash "$REPO/scripts/staging-guard.sh" "$T/proj/security-config.yaml"
+  expect_rc 2
+  grep -q 'staging_url is empty' "$T/err" || fail "the guard cannot read the config"
+  grep -qx '  api_keys: false' "$T/proj/security-config.yaml" || fail "api_keys is on"
+}
+
+# setup_answers ANSWERS WANT_STAGING: production is example.com.
+setup_answers() {
+  RC=0
+  printf '%b' "$1" | bash "$REPO/scripts/setup.sh" --target "$T/proj" > "$T/out" 2> "$T/err" || RC=$?
+  expect_rc 0
+  run bash "$REPO/scripts/staging-guard.sh" "$T/proj/security-config.yaml"
+  expect_rc 0
+  [[ "$(< "$T/out")" == "$2" ]] || fail "staging: $(< "$T/out")"
+}
+
+# --- deploy.sh --------------------------------------------------------------
+
+deploy() { run bash "$REPO/scripts/deploy.sh" --target "$T/proj" "$@"; }
+tree_hash() { (cd -- "$T/proj" && find . -type f -exec sha256sum {} + | sort | sha256sum); }
+
+deploy_fresh() {
+  deploy
+  expect_rc 0
+  [[ -x "$T/proj/scripts/staging-guard.sh" ]] || fail "staging-guard.sh is not executable"
+  [[ -f "$T/proj/.claude/agents/database-auditor.md" ]] || fail "no database-auditor"
+  # The copy works on its own, and its own files do not look like secrets.
+  git init -q "$T/proj"
+  run "$PY" -I "$T/proj/scripts/security_scan.py" --root "$T/proj" --mode full
+  expect_rc 0
+  grep -qx 'full scan: 0 finding(s)' "$T/out" || fail "scan of a fresh copy: $(< "$T/out")"
+  [[ -z "$(find "$T/proj" -name __pycache__)" ]] || fail "the scan left a __pycache__"
+  ! grep -qE '[:=]' "$T/proj/.claude/security-team.sha256" || fail "gitleaks may flag the manifest"
+  run bash "$T/proj/scripts/setup.sh" --non-interactive --target "$T/proj"
+  expect_rc 0
+  local before
+  before="$(tree_hash)"
+  deploy
+  expect_rc 0
+  grep -qx 'already up to date' "$T/out" || fail "second run: $(< "$T/out")"
+  [[ "$(tree_hash)" == "$before" ]] || fail "the second run changed files"
+}
+
+# Everything git tracks for a project must be in deploy.py's list.
+deploy_is_complete() {
+  local file
+  deploy
+  expect_rc 0
+  while IFS= read -r file; do
+    case "$file" in scripts/deploy.sh|scripts/lib/deploy.py) continue ;; esac
+    [[ -f "$T/proj/$file" ]] || fail "not deployed: $file"
+  done < <(cd -- "$REPO" && find .claude/agents .claude/hooks .claude/skills scripts docs -type f \
+    -not -name '*.pyc')
+}
+
+deploy_merges() {
+  mkdir -- "$T/proj/.claude"
+  printf '%s\n' '{"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Write", "hooks": []}]}}' \
+    > "$T/proj/.claude/settings.json"
+  printf 'node_modules' > "$T/proj/.gitignore"
+  deploy
+  expect_rc 0
+  "$PY" -I -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+hooks = data["hooks"]["PreToolUse"]
+assert data["model"] == "opus" and len(hooks) == 2 and hooks[0]["matcher"] == "Write"
+assert "pre-bash-guard.sh" in hooks[1]["hooks"][0]["command"]
+' "$T/proj/.claude/settings.json" || fail "settings: $(< "$T/proj/.claude/settings.json")"
+  [[ "$(head -n 2 "$T/proj/.gitignore" | tr '\n' ' ')" == "node_modules .env " ]] \
+    || fail ".gitignore: $(< "$T/proj/.gitignore")"
+}
+
+# blocked SETUP_COMMAND: deploy stops, names the problem, and writes nothing.
+blocked() {
+  (cd -- "$T/proj" && bash -c "$1")
+  local before
+  before="$(tree_hash)"
+  deploy
+  expect_rc 1
+  [[ "$(tree_hash)" == "$before" ]] || fail "files changed"
+  grep -qF -- "$2" "$T/err" || fail "stderr: $(< "$T/err")"
+}
+
+deploy_update() {
+  deploy
+  expect_rc 0
+  # Pretend an older version was deployed: change a file and its recorded hash.
+  printf 'old\n' > "$T/proj/scripts/setup.sh"
+  local manifest="$T/proj/.claude/security-team.sha256" hash
+  hash="$(sha256sum < "$T/proj/scripts/setup.sh")"
+  sed "s#^.*  scripts/setup.sh\$#${hash%% *}  scripts/setup.sh#" "$manifest" > "$T/manifest"
+  cp -- "$T/manifest" "$manifest"
+  deploy
+  expect_rc 0
+  cmp -s -- "$REPO/scripts/setup.sh" "$T/proj/scripts/setup.sh" || fail "setup.sh was not updated"
+  printf 'edited\n' >> "$T/proj/scripts/setup.sh"
+  deploy
+  expect_rc 1
+  grep -q 'scripts/setup.sh' "$T/err" || fail "an edited file was not reported"
+}
+
+deploy_dry_run() {
+  deploy --dry-run
+  expect_rc 0
+  grep -q '^would write .claude/agents/security-lead.md$' "$T/out" || fail "out: $(< "$T/out")"
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "dry run wrote files"
+}
+
+deploy_usage() {
+  run bash "$REPO/scripts/deploy.sh"
+  expect_rc 2
+  run bash "$REPO/scripts/deploy.sh" --target "$REPO"
+  expect_rc 2
+  deploy --bogus
+  expect_rc 2
+}
+
+# --- cases ------------------------------------------------------------------
+
+run_test "firestore: a public write to everything is critical" firestore \
+  "public-write:CRITICAL:5 public-read:HIGH:5" 'match /{x=**} {' 'allow read, write: if true; }'
+run_test "firestore: allow with no condition is public" firestore "public-write:CRITICAL:4" \
+  'match /a/{id} { allow create; }'
+run_test "firestore: a public read of one collection is medium" firestore "public-read:MEDIUM:4" \
+  'match /posts/{id} { allow get, list: if (true); }'
+run_test "firestore: test mode is reported" firestore "public-write:CRITICAL:4 public-read:HIGH:4" \
+  'match /{x=**} { allow read, write: if request.time < timestamp.date(2027, 1, 1); }'
+run_test "firestore: any signed-in user is reported" firestore "any-user-write:MEDIUM:4" \
+  'match /a/{id} { allow write: if request.auth != null; }'
+run_test "firestore: an ownership check passes" firestore "" \
+  'match /a/{id} { allow read, write: if request.auth != null && request.auth.uid == id; }'
+run_test "firestore: an expiry combined with an owner check passes" firestore "" \
+  'match /a/{id} { allow read: if request.time < resource.data.end && request.auth.uid == id; }'
+run_test "firestore: deny and commented-out rules pass" firestore "" \
+  'match /a/{id} { allow read: if false; // allow write: if true;' '/* allow write; */ }'
+run_test "rtdb: a public root is critical, with line numbers" rtdb \
+  "public-read:HIGH:2 public-write:CRITICAL:3" $'{"rules": { // open\n".read": true,\n".write": "true"}}'
+# shellcheck disable=SC2016  # $id is a Firebase wildcard
+# shellcheck disable=SC2016  # $id is a Firebase wildcard
+run_test "rtdb: nested rules are read" rtdb "any-user-write:MEDIUM:1" \
+  '{"rules": {".read": false, "a": {"$id": {".write": "auth != null"}}}}'
+run_test "rtdb: a rules file named in firebase.json is read" rtdb_named_in_config
+run_test "hosting: missing headers are low" hosting "hosting-headers:LOW:1" '{"hosting": {"public": "dist"}}'
+run_test "hosting: publishing the project root is high" hosting \
+  "hosting-headers:LOW:1 hosting-public-root:HIGH:1" '{"hosting": {"public": "./"}}'
+run_test "hosting: a full header set passes" hosting "" \
+  '{"hosting": [{"public": "dist", "headers": [{"source": "**", "headers": [{"key": "Content-Security-Policy", "value": "frame-ancestors none"}, {"key": "X-Content-Type-Options", "value": "nosniff"}]}]}]}'
+run_test "firebase: broken JSON is an error, not a pass" unreadable database.rules.json '{"rules": '
+run_test "firebase: unbalanced rules are an error, not a pass" unreadable firestore.rules \
+  'service cloud.firestore { match /a/{id} { allow read: if false; }'
+run_test "secret: a token is found and never printed" secret "github-token:HIGH:2" "$TOKEN"
+run_test "secret: a database URL with a password" secret "database-url:HIGH:2" 'postgres:''//app:hunter22@db.internal/x'
+run_test "secret: a local database URL passes" secret "" "postgres://app:hunter22@localhost/x"
+run_test "secret: a hard-coded password is medium" secret "assigned-secret:MEDIUM:2" 'const pass''word = "s3cretvalue99x"'
+run_test "secret: a value read from the environment passes" secret "" 'const password = process.env.DB_PASSWORD'
+run_test "diff mode reports only changed files" diff_sees_only_changes
+run_test "files git ignores are skipped, and an env file it does not ignore is reported" ignored_files_are_skipped
+run_test "history finds a secret that was deleted" history_finds_a_deleted_secret
+run_test "history refuses a shallow clone" history_refuses_shallow
+run_test "the scan exits 2 outside git and on a bad --base" scan_errors
+run_test "the scan and the commit guard use the same secret rules" rules_match_hook
+
+readonly BLOCK_CASES=(
+  'https://example.com|["example.com"]'
+  'https://EXAMPLE.COM|["example.com"]'
+  'https://example.com|["EXAMPLE.COM."]'
+  'https://example.com./|["example.com"]'
+  'https://www.example.com|["example.com"]'
+  'https://staging.example.com|["*.example.com"]'
+  'https://a.b.example.com|["*.example.com"]'
+  'https://example.com|["*.example.com"]'
+  '|["example.com"]'
+  'http://staging.test.dev|[]'
+  'ftp://staging.test.dev|[]'
+  'https://user@staging.test.dev|[]'
+  'https://staging.test.dev/?q=1|[]'
+  'https://staging.test.dev/#top|[]'
+  'javascript:alert(1)|[]'
+  'https://staging.test.dev|["*example.com"]'
+  'https://staging.test.dev|["exa mple.com"]'
+)
+for case_row in "${BLOCK_CASES[@]}"; do
+  run_test "guard blocks '${case_row%%|*}' with production ${case_row#*|}" guard 2 "${case_row%%|*}" "${case_row#*|}"
+done
+run_test "guard allows staging.example.com under example.com" guard 0 "https://staging.example.com" '["example.com"]'
+run_test "guard allows http://localhost:3000" guard 0 "http://localhost:3000" '["example.com"]'
+run_test "guard rejects a malformed or missing config" guard_malformed_config
+
+run_test "setup asks again when staging is a production host" setup_answers \
+  '\nexample.com\nhttps://www.example.com\nhttps://staging.example.com\n\n\n\n\n\n\n\n\n\n' \
+  "https://staging.example.com"
+run_test "setup turns on database and firebase_gcp when it finds their files" setup_detects_modules
+
+run_test "deploy to an empty project works and a second run changes nothing" deploy_fresh
+run_test "deploy copies every agent, hook, skill, script, and doc" deploy_is_complete
+run_test "deploy adds to settings.json and .gitignore and keeps what was there" deploy_merges
+run_test "deploy stops at a file the project already has" blocked \
+  'mkdir scripts && echo mine > scripts/setup.sh' "scripts/setup.sh"
+run_test "deploy stops at settings.json it cannot parse" blocked \
+  'mkdir .claude && echo "{ // x" > .claude/settings.json' "not valid JSON"
+if [[ "${OSTYPE:-}" != msys* && "${OSTYPE:-}" != cygwin* ]]; then
+  run_test "deploy does not write through a symlink" blocked \
+    'mkdir ../outside && ln -s ../outside scripts' "symlink"
+fi
+run_test "deploy updates an old file but never an edited one" deploy_update
+run_test "deploy --dry-run writes nothing" deploy_dry_run
+run_test "deploy rejects bad arguments and its own repo" deploy_usage
+
+scripts_lint() {
+  local file
+  while IFS= read -r file; do
+    bash -n "$file" || fail "$file does not parse"
+    ! grep -nE '(^|[;&|[:space:]])eval([[:space:]]|$)' -- "$file" | grep -vE '^[0-9]+:[[:space:]]*#' \
+      || fail "eval in $file"
+    ! grep -q $'\r' -- "$file" || fail "CRLF in $file"
+  done < <(find "$REPO/scripts" "$REPO/.claude" "$REPO/tests" -name '*.sh')
+}
+run_test "every .sh file parses and follows the shell rules" scripts_lint
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+(( failed == 0 ))

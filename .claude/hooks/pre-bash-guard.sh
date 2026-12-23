@@ -409,8 +409,7 @@ def git(argv, cwd, ctx):
     if sub in ("add", "stage"):
         if any(a == "--force" or re.match(r"^-[A-Za-z]*f", a) for a in argv[i + 1:]):
             ctx.forced = True
-        if d is not None:
-            ctx.added.add(d)
+        ctx.added.add(d)
     elif sub in ("commit", "push"):
         if d is None:
             raise Deny("cannot tell which directory git %s runs in, so it cannot be "
@@ -418,8 +417,11 @@ def git(argv, cwd, ctx):
         if sub == "commit" and ctx.forced:
             raise Deny("git add --force and git commit in one command cannot be checked; "
                        "run git add first")
-        if sub == "commit" and d in ctx.added:
-            ctx.records.append(("untracked", d))
+        if sub == "commit" and None in ctx.added:
+            raise Deny("cannot tell which directory git add runs in, so the commit after it "
+                       "cannot be checked; run git add first")
+        if sub == "commit":
+            ctx.records.extend(("untracked", a) for a in sorted(ctx.added))
         ctx.records.append((sub, d))
 
 
@@ -696,6 +698,12 @@ check_git() {
     || [[ "$inside" != "true" ]]; then
     return 0
   fi
+  # ls-files lists only what is under its directory, but git add in a
+  # subdirectory can stage files anywhere in the repo.
+  if [[ "$kind" == "untracked" ]]; then
+    dir="$(git -C "$dir" rev-parse --show-toplevel 2> /dev/null)" \
+      || deny "git failed while checking $label for secrets, so it is blocked"
+  fi
   ensure_tmp
   : > "$tmp/names"
   : > "$tmp/diff"
@@ -748,7 +756,7 @@ run_gitleaks() {
   report_hit "$label" "$hit"
 }
 
-# read_guard_config CONFIG: the load sequence of run-scans.sh load_staging_target.
+# read_guard_config CONFIG: the same checks as scripts/staging-guard.sh.
 # Runs in a subshell, so die only ends the subshell. Prints one production entry per line.
 # shellcheck disable=SC2154  # cfg_items, cfg_value, and lib_reason are set by common.sh
 read_guard_config() {
