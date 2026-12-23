@@ -174,11 +174,7 @@ parse_domains() {
 parse_staging() {
   staging_url=""
   [[ -n "$1" ]] || return 0
-  parse_staging_url "$1" || { warn "$lib_reason"; return 1; }
-  if prod_match "$parsed_host" ${prod_domains[@]+"${prod_domains[@]}"}; then
-    warn "$lib_reason"
-    return 1
-  fi
+  staging_guard "$1" ${prod_domains[@]+"${prod_domains[@]}"} || { warn "$lib_reason"; return 1; }
   staging_url="$parsed_url"
 }
 
@@ -225,10 +221,13 @@ collect_answers() {
     printf 'Detected stacks: %s\n' "$(stack_summary)" >&2
     printf '%s\n' \
       "Production domains are never actively tested. example.com blocks example.com" \
-      "and www.example.com only; *.example.com blocks it and every subdomain." >&2
+      "and www.example.com only; *.example.com blocks it and every subdomain." \
+      "Staging tests stay off if you leave the staging URL blank. With one, they run" \
+      "only when you type /security-check staging: a few requests, up to 20 failed" \
+      "logins, and up to 10 incomplete forms." >&2
   fi
   ask "Project name [$default_name]" "$default_name" parse_name
-  ask "Production domains, comma-separated (blank for none)" "" parse_domains
+  ask "Production domains, comma-separated (needed for a staging URL)" "" parse_domains
   ask "Staging URL for active tests, https:// or http://localhost (blank for none)" "" parse_staging
   ask "Auth type ($(join_list "${AUTH_TYPES[@]}")) [none]" "none" parse_auth
   for row in "${MODULE_TABLE[@]}"; do

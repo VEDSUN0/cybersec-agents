@@ -1,6 +1,6 @@
 ---
 name: appsec-scanner
-description: Web AppSec specialist. Use proactively on code changes to audit OWASP Top 10 issues by hand, verify leaked-secret findings, and review dependencies.
+description: Web AppSec specialist. Use only when security-lead or the user asks. Audits OWASP Top 10 issues by hand, verifies leaked-secret findings, and reviews dependencies.
 tools: Read, Grep, Glob, Bash
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: database-auditor
-description: Database security auditor. Use proactively before any other review, and when rules, schemas, migrations, or queries change. Checks Firestore, Realtime Database, Storage, and SQL access, tenant isolation, encryption, and backups.
+description: Database security auditor. Use only when security-lead or the user asks. Checks Firestore, Realtime Database, Storage, and SQL access, tenant isolation, encryption, and backups.
 tools: Read, Grep, Glob
 ---
 

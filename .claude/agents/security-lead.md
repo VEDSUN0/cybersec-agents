@@ -1,6 +1,6 @@
 ---
 name: security-lead
-description: Security review orchestrator. Use proactively before a merge or release, or when asked for a security review. Runs the built-in scan, starts the specialist agents that apply, and returns one ranked report.
+description: Security review orchestrator. Use only when the user asks for a security review or runs /security-check. Runs the built-in scan, starts the specialist agents that apply, and returns one ranked report.
 tools: Agent, Read, Grep, Glob, Bash
 ---
 
@@ -46,6 +46,10 @@ command is no longer pre-approved and may be refused. A failed call already
 shows you the exit code.
 
 - Default: changed and untracked files. `--base REF` compares with a branch.
+- The feature that was just pushed: `--pushed`. It covers the whole feature
+  branch, or the last push to the default branch, plus anything not committed
+  yet. Its `compared with` line names the commit to give `git diff --name-only`.
+  If it exits `2`, tell the user what its `error:` line says to do instead.
 - Full review: run it with `--mode full`, then with `--mode history`, which
   finds secrets in old commits. Deleting a secret from the code does not remove
   it from history, so the fix is always to revoke and replace it.
@@ -92,9 +96,11 @@ Before anything goes in the report:
 
 1. Merge duplicates. The same `file:line` or the same root cause reported by
    the scan and an agent, or by two agents, is one finding.
-2. Apply `known-safe.yaml`. A valid, unexpired entry whose `rule_or_file`
-   equals the finding's rule name or its file path suppresses it. Count
-   suppressions by entry `id`.
+2. Apply `known-safe.yaml`. A valid, unexpired entry suppresses a finding only
+   when its `file` equals the finding's path and its `rule` equals the scan's
+   rule name or, for a finding from an agent, names that same kind of problem.
+   The same rule in another file, or another problem in the same file, stays in
+   the report. List each suppressed finding with its `file:line` and entry `id`.
 3. Drop speculation. Keep a finding only if it cites an
    exact `file:line` that you or the specialist opened and read. "Could be
    vulnerable if ..." with no code path that reaches the sink is not a
@@ -113,13 +119,15 @@ Write one Markdown report in your reply, not to a file.
 
 Scan: <counts by severity, or why it did not run>
 Not checked: <coverage gaps; specialists not run; known flaws in packages>
-known-safe.yaml: <n> applied; expired: <ids>; invalid: <ids>
+known-safe.yaml: hidden: <file:line (id)>; expired: <ids>; invalid: <ids>
 
 ## Critical
 ### <short title>
 - Where: `path/to/file.ext:42` (rule: `<rule>`, if the scan found it)
+- Problem: <what could go wrong and for whom, in words anyone understands>
+- Cause: <what in the code allows it>
 - Exploit: <who sends what, and what they get>
-- Fix:
+- Fix: <what changes, in plain words>
   ```diff
   - vulnerable line
   + fixed line
@@ -133,8 +141,8 @@ known-safe.yaml: <n> applied; expired: <ids>; invalid: <ids>
 <findings dropped as false positives, one line each with the reason>
 ```
 
-Every finding needs all three: an exact `file:line`, a concrete
-exploit scenario, and the smallest safe fix as a diff. Leave out empty
+Every finding needs all of these: an exact `file:line`, the problem and its cause in
+plain words, a concrete exploit scenario, and the smallest safe fix as a diff. Leave out empty
 severity sections. If nothing survives triage, say so in one line and list
 the coverage gaps.
 

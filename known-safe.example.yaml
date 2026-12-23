@@ -4,23 +4,26 @@
 # commit it, so every suppression goes through code review.
 #
 # Rules:
-# - Every field is required: id, rule_or_file, reason, approved_by, expires_on.
+# - Every field is required: id, rule, file, reason, approved_by, expires_on.
 #   An entry missing any field is rejected.
 # - expires_on is a quoted "YYYY-MM-DD" string. On or after that date the
 #   entry is ignored and the finding comes back.
-# - rule_or_file names one rule id or one file path. A wildcard-only value
-#   such as "*" is rejected.
+# - An entry hides one kind of problem in one file. The same problem in another
+#   file is still reported. rule is the name shown in the report, and file is
+#   the path from the project root. Wildcards are rejected.
 # - id is stable (KS-0001, KS-0002, ...). Never reuse an id.
 
 entries:
   - id: "KS-0001"
-    rule_or_file: "tests/fixtures/fake-credentials.json"
+    rule: "private-key"
+    file: "tests/fixtures/fake-credentials.json"
     reason: "Test fixture with dummy keys that are not valid anywhere."
     approved_by: "Sam Example"
     expires_on: "2027-06-30"
 
   - id: "KS-0002"
-    rule_or_file: "assigned-secret"
-    reason: "Matches only form labels in src/labels.ts, which hold no credentials."
+    rule: "assigned-secret"
+    file: "src/labels.ts"
+    reason: "Matches only form labels, which hold no credentials."
     approved_by: "Sam Example"
     expires_on: "2027-03-31"

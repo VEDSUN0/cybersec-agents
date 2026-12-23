@@ -24,6 +24,7 @@ project:
   #                    staging.example.com stays allowed.
   #   "*.example.com"  blocks every subdomain at any depth, and example.com.
   # Agents only read these hosts passively (for example public headers).
+  # If this list is empty, active tests may only run against localhost.
   production_domains:
     - "example.com"
     - "app.example.com"

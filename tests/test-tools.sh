@@ -197,6 +197,41 @@ diff_sees_only_changes() {
   found "github-token:HIGH:2" --mode diff --base HEAD~1
 }
 
+push_file() {
+  printf '%s\n' "$TOKEN" > "$T/proj/$1"
+  git -C "$T/proj" add -A
+  commit -m "$1"
+  git -C "$T/proj" push -q "${@:2}" 2> /dev/null
+}
+
+# --pushed covers the whole feature branch, or the last push to the default branch.
+pushed_feature() {
+  git init -q -b main "$T/proj"
+  scan --pushed
+  expect_rc 2
+  git init -q --bare "$T/origin.git"
+  git -C "$T/proj" remote add origin "$T/origin.git"
+  push_file old.txt -u origin main
+  scan --pushed
+  expect_rc 2
+  grep -q -- '--mode full' "$T/err" || fail "stderr: $(< "$T/err")"
+  push_file two.txt
+  found "github-token:HIGH:1" --pushed
+  grep -q '"path": "two.txt"' "$T/out" || fail "out: $(< "$T/out")"
+  git -C "$T/proj" checkout -q -b feature
+  push_file f1.txt origin feature
+  push_file f2.txt origin feature
+  found "github-token:HIGH:1 github-token:HIGH:1" --pushed
+  ! grep -q 'two.txt' "$T/out" || fail "a file from main was reported"
+  # A merge that was pushed to main still counts as the feature.
+  git -C "$T/proj" checkout -q main
+  git -C "$T/proj" merge -q feature
+  git -C "$T/proj" push -q
+  found "github-token:HIGH:1 github-token:HIGH:1" --pushed
+  scan --pushed --base HEAD
+  expect_rc 2
+}
+
 ignored_files_are_skipped() {
   printf '.env\n' > "$T/proj/.gitignore"
   printf '%s\n' "$TOKEN" > "$T/proj/.env"
@@ -237,15 +272,53 @@ scan_errors() {
   expect_rc 2
 }
 
+# large_file WANT_RC: a token at the end of a 3 MB file is found. A file too big to
+# read is an error, not a pass.
+large_file() {
+  git init -q "$T/proj"
+  { printf '%03000000d\n' 0; printf '%s\n' "$TOKEN"; } > "$T/proj/dump.sql"
+  found "github-token:HIGH:2"
+  : > "$T/proj/dump.sql"
+  "$PY" -I -c 'import sys; open(sys.argv[1], "wb").truncate(51 << 20)' "$T/proj/huge.sql"
+  scan --mode full
+  expect_rc 2
+  grep -q '^error: .*huge.sql' "$T/err" || fail "stderr: $(< "$T/err")"
+}
+
+nul_byte_file() {
+  printf 'a\0b\n%s\n' "$TOKEN" > "$T/proj/app.js"
+  found "github-token:HIGH:2"
+  git -C "$T/proj" add -A
+  commit -m one
+  found "github-token:HIGH:0" --mode history
+}
+
+# The value has no known shape, so only the file name gives it away.
+history_finds_a_deleted_env_file() {
+  git init -q "$T/proj"
+  printf 'PIN=1\n' > "$T/proj/.env"
+  printf 'PIN=\n' > "$T/proj/.env.example"
+  git -C "$T/proj" add -A
+  commit -m one
+  git -C "$T/proj" rm -q .env
+  commit -m two
+  found "" --mode full
+  found "secret-file:HIGH:0" --mode history
+}
+
+env_file_names() {
+  printf 'PIN=1\n' | tee "$T/proj/prod.env" "$T/proj/example.env" > "$T/proj/.env.sample"
+  found "secret-file:HIGH:0"
+  grep -q '"path": "prod.env"' "$T/out" || fail "out: $(< "$T/out")"
+}
+
 # The commit guard and the scan must agree on what a secret looks like.
 rules_match_hook() {
   "$PY" -I -c '
 import re, sys
-hook, scan = (open(p, encoding="utf-8").read() for p in sys.argv[1:])
-rules = re.findall(r"\(\"([a-z-]+)\", (r\".*\")\),", hook[hook.index("RULES = tuple"):])
-assert len(rules) == 8, len(rules)
-for name, pattern in rules:
-    assert re.search(re.escape("(\"%s\", " % name) + r"\"\w+\", " + re.escape(pattern), scan), name
+tables = [re.search(r"\nSECRETS = .*?\n\)\)\n", open(p, encoding="utf-8").read(), re.S) for p in sys.argv[1:]]
+assert all(tables), "no SECRETS table"
+assert tables[0].group(0) == tables[1].group(0), "the SECRETS tables differ"
 ' "$REPO/.claude/hooks/pre-bash-guard.sh" "$REPO/scripts/security_scan.py"
 }
 
@@ -315,6 +388,16 @@ setup_detects_modules() {
   grep -qx '  api_keys: false' "$T/proj/security-config.yaml" || fail "api_keys is on"
 }
 
+# With no production host listed, setup must not write a staging URL that the guard refuses.
+setup_needs_production() {
+  RC=0
+  printf '\n\nhttps://example.com\n\n\n\n\n\n\n\n\n\n\n' \
+    | bash "$REPO/scripts/setup.sh" --target "$T/proj" > "$T/out" 2> "$T/err" || RC=$?
+  expect_rc 0
+  grep -q 'production_domains is empty' "$T/err" || fail "stderr: $(< "$T/err")"
+  grep -qx '  staging_url: ""' "$T/proj/security-config.yaml" || fail "staging_url was written"
+}
+
 # setup_answers ANSWERS WANT_STAGING: production is example.com.
 setup_answers() {
   RC=0
@@ -327,7 +410,61 @@ setup_answers() {
 
 # --- deploy.sh --------------------------------------------------------------
 
-deploy() { run bash "$REPO/scripts/deploy.sh" --target "$T/proj" "$@"; }
+deploy() { run bash "$REPO/scripts/deploy.sh" --target "$T/proj" --non-interactive --guard on "$@"; }
+
+# answer ANSWERS [ARG...]: deploy with its questions answered on stdin.
+answer() {
+  local answers="$1"
+  shift
+  RC=0
+  printf '%b' "$answers" | bash "$REPO/scripts/deploy.sh" --target "$T/proj" "$@" > "$T/out" 2> "$T/err" || RC=$?
+}
+guard_is() {
+  local got=off
+  if grep -qs 'pre-bash-guard.sh' "$T/proj/.claude/settings.json"; then got=on; fi
+  [[ "$got" == "$1" ]] || fail "the guard is $got, want $1"
+}
+
+# The first question is the guard, the second is whether to write the listed files.
+deploy_asks() {
+  answer 'y\nn\n'
+  expect_rc 0
+  grep -q 'The guard' "$T/err" || fail "the guard is not explained: $(< "$T/err")"
+  grep -q 'would write scripts/setup.sh' "$T/out" || fail "the changes are not listed"
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "files were written after a no"
+  answer '\n\n'
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "files were written without a yes"
+  answer 'y\n'
+  expect_rc 1
+  [[ -z "$(ls -A -- "$T/proj")" ]] || fail "files were written with no answer"
+  answer '\ny\n'
+  expect_rc 0
+  [[ -f "$T/proj/scripts/setup.sh" ]] || fail "nothing was written after a yes"
+  guard_is off
+  answer 'y\ny\n'
+  guard_is on
+}
+
+deploy_guard_choice() {
+  run bash "$REPO/scripts/deploy.sh" --target "$T/proj" --non-interactive
+  expect_rc 0
+  guard_is off
+  project_file .claude/settings.json '{"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Write", "hooks": []}]}}'
+  deploy
+  guard_is on
+  # An update keeps the choice.
+  run bash "$REPO/scripts/deploy.sh" --target "$T/proj" --non-interactive
+  guard_is on
+  deploy --guard off
+  expect_rc 0
+  guard_is off
+  "$PY" -I -c '
+import json, sys
+assert json.load(open(sys.argv[1])) == {"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Write", "hooks": []}]}}
+' "$T/proj/.claude/settings.json" || fail "settings: $(< "$T/proj/.claude/settings.json")"
+  deploy --guard maybe
+  expect_rc 2
+}
 tree_hash() { (cd -- "$T/proj" && find . -type f -exec sha256sum {} + | sort | sha256sum); }
 
 deploy_fresh() {
@@ -394,10 +531,10 @@ deploy_keeps_env_example() {
   grep -qx 'already up to date' "$T/out" || fail "second run: $(< "$T/out")"
 }
 
-# An earlier version registered the hook without the Monitor tool.
+# deploy_updates_matcher OLD: an earlier version registered the hook for fewer tools.
 deploy_updates_matcher() {
   mkdir -- "$T/proj/.claude"
-  sed 's/Bash|Monitor|PowerShell/Bash|PowerShell/' "$REPO/.claude/settings.json" > "$T/proj/.claude/settings.json"
+  sed "s/\"matcher\": .*/\"matcher\": \"$1\",/" "$REPO/.claude/settings.json" > "$T/proj/.claude/settings.json"
   deploy
   expect_rc 0
   cmp -s -- "$REPO/.claude/settings.json" "$T/proj/.claude/settings.json" \
@@ -554,6 +691,51 @@ run_test "secret: a database URL with a password" secret "database-url:HIGH:2" '
 run_test "secret: a local database URL passes" secret "" "postgres://app:hunter22@localhost/x"
 run_test "secret: a hard-coded password is medium" secret "assigned-secret:MEDIUM:2" 'const pass''word = "s3cretvalue99x"'
 run_test "secret: a value read from the environment passes" secret "" 'const password = process.env.DB_PASSWORD'
+# Samples are joined at run time so this file holds no key-shaped string.
+hex="$(printf '0a1b2c3d%.0s' {1..6})"
+for sample in "elevenlabs-key sk _$hex" "groq-key gsk _$hex" "huggingface-token hf _$hex" \
+  "replicate-token r8 _$hex" "xai-key xai -$hex" "sendgrid-key SG .${hex:0:22}.${hex:0:43}" \
+  "stripe-webhook-secret whsec _${hex:0:32}" "twilio-auth-token TWILIO _AUTH_TOKEN=${hex:0:32}" \
+  "google-oauth-secret GOCSPX -${hex:0:28}" "gitlab-token glpat -${hex:0:20}" "npm-token npm _${hex:0:36}" \
+  "supabase-access-token sbp _${hex:0:40}" "slack-webhook https ://hooks.slack.com/services/T0AAAAAAA/B0AAAAAAA/${hex:0:24}"; do
+  read -r rule head rest <<< "$sample"
+  want="$rule:HIGH:2"
+  if [[ "$rule" == twilio* ]]; then want+=" unquoted-secret:MEDIUM:2"; fi
+  run_test "secret: $rule is found" secret "$want" "$head$rest"
+done
+for line in "DB_PASS""WORD=Tr0ub4dorAnd3xtra" "export JWT_SEC""RET=Tr0ub4dor/And+3xtra=" "ENV API_""KEY Tr0ub4dorAnd3xtra" \
+  "  db_pass""word: Tr0ub4dorAnd3xtra"; do
+  run_test "secret: unquoted: ${line%%[=: ]*}" secret "unquoted-secret:MEDIUM:2" "$line"
+done
+# shellcheck disable=SC2016  # the $ signs are part of the scanned text
+for line in 'DB_PASSWORD=' 'DB_PASSWORD=${DB_PASSWORD_V2_prod}' 'DB_PASSWORD=your-password-123' \
+  'SECRET_FILE=config/app-v2-settings' 'API_KEY=/run/secrets/api_key_v2' 'password: hashPassword12(input),' \
+  'token = parse_token_v2_from_request'; do
+  run_test "secret: not a password: $line" secret "" "$line"
+done
+run_test "secret: found at the end of a large file, and a file too big to scan is an error" large_file
+run_test "secret: found in a file with a NUL byte" nul_byte_file
+run_test "env files are found by name, and example files are not" env_file_names
+run_test "history finds an env file that was deleted" history_finds_a_deleted_env_file
+
+run_test "firestore: a function that is always true is public" firestore "public-write:CRITICAL:5" \
+  'function ok() { return true; }' 'match /a/{id} { allow write: if ok(); }'
+run_test "firestore: a function defined after its use, calling another" firestore "any-user-write:HIGH:4" \
+  'match /{x=**} { allow write: if a(); }' 'function a() { let u = 1; return b(); }' \
+  'function b() { return request.auth != null; }'
+run_test "firestore: a function that is always false, negated" firestore "public-write:CRITICAL:5" \
+  'function no() { return false }' 'match /a/{id} { allow write: if !no() || request.auth.uid == id; }'
+run_test "firestore: the nearest function of that name is used" firestore "public-write:CRITICAL:6" \
+  'function ok() { return false; }' 'match /a/{id} { allow write: if ok(); }' \
+  'match /b/{id} { function ok() { return true; } allow write: if ok(); }'
+run_test "firestore: a function out of scope is not used" firestore "" \
+  'match /a/{id} { function ok() { return true; } }' 'match /b/{id} { allow write: if ok(); }'
+run_test "firestore: a function that checks the owner passes" firestore "" \
+  'function own(id) { return request.auth.uid == id; }' 'match /a/{id} { allow write: if own(id) && (own(id) || true); }'
+run_test "firestore: a call that is only part of the condition is not the condition" firestore "" \
+  'function ok(x) { return true; }' 'match /a/{id} { allow write: if ok(id) == ok(resource.data.a); }'
+run_test "firebase: a function that calls itself is an error, not a crash" unreadable firestore.rules \
+  'service cloud.firestore { function a() { return a(); } match /a/{id} { allow write: if a(); } }'
 run_test "firestore: doubled parentheses do not hide an open rule" firestore \
   "public-read:MEDIUM:4" 'match /a/{id} { allow read: if ((true)); }'
 run_test "firebase: a rule with no semicolon is an error, not a pass" unreadable firestore.rules \
@@ -566,6 +748,7 @@ if [[ "${OSTYPE:-}" == linux* ]]; then
 fi
 run_test "history sees a file that .gitattributes hides from diffs" history_ignores_attributes
 run_test "diff mode reports only changed files" diff_sees_only_changes
+run_test "--pushed checks the feature that was just pushed" pushed_feature
 run_test "files git ignores are skipped, and an env file it does not ignore is reported" ignored_files_are_skipped
 run_test "history finds a secret that was deleted" history_finds_a_deleted_secret
 run_test "history refuses a shallow clone" history_refuses_shallow
@@ -588,6 +771,7 @@ readonly BLOCK_CASES=(
   'https://staging.test.dev/?q=1|[]'
   'https://staging.test.dev/#top|[]'
   'javascript:alert(1)|[]'
+  'https://example.com|[]'
   'https://staging.test.dev|["*example.com"]'
   'https://staging.test.dev|["exa mple.com"]'
 )
@@ -596,18 +780,24 @@ for case_row in "${BLOCK_CASES[@]}"; do
 done
 run_test "guard allows staging.example.com under example.com" guard 0 "https://staging.example.com" '["example.com"]'
 run_test "guard allows http://localhost:3000" guard 0 "http://localhost:3000" '["example.com"]'
+run_test "guard allows localhost with no production domains" guard 0 "http://localhost:3000" '[]'
 run_test "guard rejects a malformed or missing config" guard_malformed_config
 
 run_test "setup asks again when staging is a production host" setup_answers \
   '\nexample.com\nhttps://www.example.com\nhttps://staging.example.com\n\n\n\n\n\n\n\n\n\n' \
   "https://staging.example.com"
+run_test "setup refuses a staging URL when no production domain is listed" setup_needs_production
 run_test "setup turns on database and firebase_gcp when it finds their files" setup_detects_modules
 
+run_test "deploy asks about the guard, lists the changes, and writes only after a yes" deploy_asks
+run_test "deploy turns the guard on and off and keeps the choice" deploy_guard_choice
 run_test "deploy to an empty project works and a second run changes nothing" deploy_fresh
 run_test "deploy copies every agent, hook, skill, script, and doc" deploy_is_complete
 run_test "deploy adds to settings.json and .gitignore and keeps what was there" deploy_merges
 run_test "deploy does not make git ignore .env.example" deploy_keeps_env_example
-run_test "deploy updates the hook entry of an earlier version" deploy_updates_matcher
+for old in "Bash|PowerShell" "Bash|Monitor|PowerShell"; do
+  run_test "deploy updates the hook entry of an earlier version: $old" deploy_updates_matcher "$old"
+done
 run_test "deploy stops at a file the project already has" blocked \
   'mkdir scripts && echo mine > scripts/setup.sh' "scripts/setup.sh"
 run_test "deploy stops at settings.json it cannot parse" blocked \
