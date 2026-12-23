@@ -119,7 +119,7 @@ parse_staging_url() {
 }
 
 # staging_guard URL ENTRY...: return 0 only when URL is a valid staging target
-# that no production entry covers. Sets parsed_url and parsed_host.
+# that no production entry covers. With no entry, only this computer is allowed. Sets parsed_url and parsed_host.
 staging_guard() {
   local url="$1"
   shift
@@ -128,6 +128,10 @@ staging_guard() {
     return 1
   fi
   parse_staging_url "$url" || return 1
+  if (( $# == 0 )) && [[ "$parsed_host" != "localhost" && "$parsed_host" != "127.0.0.1" ]]; then
+    lib_reason="production_domains is empty, so nothing shows that $parsed_host is not the live site; list the live hosts first"
+    return 1
+  fi
   if prod_match "$parsed_host" "$@"; then return 1; fi
 }
 

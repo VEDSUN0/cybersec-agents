@@ -14,7 +14,7 @@ copies this file with the agents, so it holds in any project.
 
 - Active testing means DAST, fuzzing, brute force, crawling with payloads, and any request meant to change state or trigger a fault.
 - Run active tests only against `project.staging_url` in `security-config.yaml`.
-- An empty `staging_url` means no active testing at all.
+- An empty `staging_url` means no active testing at all. An empty `production_domains` allows only `localhost` and `127.0.0.1`.
 - `staging_url` must be `https://`. Plain `http://` is allowed only for `localhost` and `127.0.0.1`.
 - Never send active tests to a host that `project.production_domains` blocks. Compare hostnames lowercased, with one trailing dot removed:
   - `example.com` blocks `example.com` and `www.example.com`. Other subdomains, such as `staging.example.com`, are allowed.

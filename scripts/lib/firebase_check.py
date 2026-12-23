@@ -17,8 +17,10 @@ import re
 WRITES = frozenset(("write", "create", "update", "delete"))
 TOKEN_RE = re.compile(
     r"\bmatch\s+(?P<path>/\S*)\s*\{"
+    r"|\bfunction\s+(?P<function>\w+)\s*\([^)]*\)\s*\{"
     r"|\ballow\s+(?P<methods>[a-z]+(?:\s*,\s*[a-z]+)*)\s*(?::\s*if\b(?P<cond>[^;]*))?;"
     r"|(?P<open>\{)|(?P<close>\})")
+RETURN_RE = re.compile(r"[^{}]*?\breturn\b([^;{}]*)")
 ALLOW_RE = re.compile(r"(?<![\w.])allow\s+[a-z]")
 EXPIRY_RE = re.compile(r"^(?:request\.time|now)<|>=?(?:request\.time|now)$")
 SIGNED_IN_RE = re.compile(r"^(?:request\.)?auth(?:(?:\.uid)?!=null|\.uid!=(?:\"\"|''))$"
@@ -65,23 +67,36 @@ def split_outside_parens(text, operator):
     return parts + [text[start:]]
 
 
-def openness(cond):
-    """Which of KINDS a condition is."""
+def called(flat):
+    """The function name if flat is one whole call, such as ok(id), else None."""
+    match = re.match(r"\w+(?=\()", flat)
+    depth = 0
+    for index in range(match.end(), len(flat)) if match else ():
+        depth += {"(": 1, ")": -1}.get(flat[index], 0)
+        if depth == 0:
+            return match.group(0) if index == len(flat) - 1 else None
+    return None
+
+
+def openness(cond, call=lambda name: "unknown"):
+    """Which of KINDS a condition is. call(name): the same for a function's result."""
     flat = re.sub(r"\s+", "", mask_strings(cond))
-    return evaluate(flat.replace("!==", "!=").replace("===", "=="))
+    return evaluate(flat.replace("!==", "!=").replace("===", "=="), call)
 
 
-def evaluate(flat):
+def evaluate(flat, call):
     if len(split_outside_parens(flat, "?")) > 1:
         return "unknown"
     for operator, pick in (("||", max), ("&&", min)):
         parts = split_outside_parens(flat, operator)
         if len(parts) > 1:
-            return pick((evaluate(part) for part in parts), key=KINDS.index)
+            return pick((evaluate(part, call) for part in parts), key=KINDS.index)
     if flat.startswith("!"):
-        return NEGATED.get(evaluate(flat[1:]), "unknown")
+        return NEGATED.get(evaluate(flat[1:], call), "unknown")
     if flat.startswith("(") and flat.endswith(")"):
-        return evaluate(flat[1:-1])
+        return evaluate(flat[1:-1], call)
+    if called(flat):
+        return call(called(flat))
     literals = LITERALS_RE.match(flat)
     if literals:
         left, operator, right = literals.groups()
@@ -119,33 +134,53 @@ def check_rules(text, path):
     text = mask_strings(strip_comments(text))
     if not re.search(r"\bservice\s+(?:cloud\.firestore|firebase\.storage)\b", text):
         return []
-    out, stack, allows = [], [], 0
+    # stack: (path, offset) of each open block. A function is visible in the block that
+    # defines it and below, even before its definition, so conditions wait for the end.
+    stack, functions, allows, kinds = [], {}, [], {}
     for token in TOKEN_RE.finditer(text):
         if token.group("path"):
-            stack.append(token.group("path"))
+            stack.append((token.group("path"), token.start()))
+        elif token.group("function"):
+            body = RETURN_RE.match(text, token.end())
+            functions[tuple(stack), token.group("function")] = body.group(1) if body else ""
+            stack.append(("", token.start()))
         elif token.group("open"):
-            stack.append("")
+            stack.append(("", token.start()))
         elif token.group("close"):
             if not stack:
                 raise CheckError("%s: unbalanced braces" % path)
             stack.pop()
         else:
-            allows += 1
-            methods = set(re.split(r"\s*,\s*", token.group("methods")))
-            cond = token.group("cond")
-            kind = "open" if cond is None else openness(cond)
-            where = "".join(stack) or "/"
-            # /databases/{db}/documents/{x=**} or /b/{bucket}/o/{x=**}
-            broad = bool(re.search(r"/(?:documents|o)/\{\w+=\*\*\}$", where))
-            line = text.count("\n", 0, token.start()) + 1
-            for writes in (True, False):
-                if (methods & WRITES) if writes else (methods - WRITES):
-                    item = judge(kind, writes, broad, path, line, where)
-                    if item:
-                        out.append(item)
+            allows.append((token, tuple(stack)))
     if stack:
         raise CheckError("%s: unbalanced braces" % path)
-    if allows != len(ALLOW_RE.findall(text)):
+
+    def resolve(cond, scope):
+        def call(name):
+            for size in range(len(scope), -1, -1):
+                key = scope[:size], name
+                if key in functions:
+                    if key not in kinds:
+                        kinds[key] = resolve(functions[key], key[0])
+                    return kinds[key]
+            return "unknown"
+        return openness(cond, call)
+
+    out = []
+    for token, scope in allows:
+        methods = set(re.split(r"\s*,\s*", token.group("methods")))
+        cond = token.group("cond")
+        kind = "open" if cond is None else resolve(cond, scope)
+        where = "".join(part for part, _ in scope) or "/"
+        # /databases/{db}/documents/{x=**} or /b/{bucket}/o/{x=**}
+        broad = bool(re.search(r"/(?:documents|o)/\{\w+=\*\*\}$", where))
+        line = text.count("\n", 0, token.start()) + 1
+        for writes in (True, False):
+            if (methods & WRITES) if writes else (methods - WRITES):
+                item = judge(kind, writes, broad, path, line, where)
+                if item:
+                    out.append(item)
+    if len(allows) != len(ALLOW_RE.findall(text)):
         raise CheckError("%s: an allow rule could not be read; is a semicolon missing?" % path)
     return out
 

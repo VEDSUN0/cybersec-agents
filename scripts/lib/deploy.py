@@ -21,7 +21,7 @@ import tempfile
 MANIFEST = ".claude/security-team.sha256"
 SETTINGS = ".claude/settings.json"
 HOOK = "pre-bash-guard.sh"
-OLD_MATCHER = "Bash|PowerShell"  # what earlier versions put in SETTINGS
+OLD_MATCHERS = ("Bash|PowerShell", "Bash|Monitor|PowerShell")  # what earlier versions put in SETTINGS
 FILES = (
     ".claude/agents/appsec-scanner.md",
     ".claude/agents/auth-logic-auditor.md",
@@ -105,7 +105,8 @@ def merged_settings(ours, theirs):
         raise DeployError("%s has an unexpected hooks section" % SETTINGS)
     if any(entry in entries for entry in mine):
         return None
-    old = [entry for entry in entries for want in mine if entry == dict(want, matcher=OLD_MATCHER)]
+    old = [entry for entry in entries for want in mine for matcher in OLD_MATCHERS
+           if entry == dict(want, matcher=matcher)]
     if old:
         old[0]["matcher"] = mine[0]["matcher"]
     elif HOOK in json.dumps(entries):

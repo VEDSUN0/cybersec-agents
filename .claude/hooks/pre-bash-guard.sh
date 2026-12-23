@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Claude Code PreToolUse hook for the Bash, Monitor, and PowerShell tools. Reads the hook
+# Claude Code PreToolUse hook for the Bash, Monitor, PowerShell, and MCP tools. Reads the hook
 # JSON on stdin and denies
 #   - git commit / git push that would ship a blocked file name or a secret,
 #   - an active scanner aimed at a host that project.production_domains blocks, or at
 #     any host other than the project.staging_url host, and
 #   - any PowerShell command that mentions git commit, git push, or a scanner, since only
 #     Bash syntax is parsed; those must go through the Bash tool.
-# It asks the user before a command in DB_CHANGES or SQL_CHANGE, which can change a live
-# database or its access rules. That is a reminder: it cannot see inside scripts.
+# It asks the user before a command in DB_CHANGES or SQL_CHANGE, or an MCP call that matches
+# MCP_CHANGE or carries SQL_CHANGE to a database server, which can change a live database or its access rules. That is a reminder: it cannot see inside scripts.
 # The production rule comes from scripts/lib/common.sh (prod_match); it is not reimplemented here.
 #
 # Allow: exit 0, empty stdout. Deny or ask: exit 0, one PreToolUse JSON object on stdout.
@@ -55,7 +55,8 @@ import urllib.parse
 
 SCANNERS = frozenset((
     "nuclei", "zap", "zap-baseline", "zap-full-scan", "zap-api-scan", "zaproxy",
-    "sqlmap", "nikto", "ffuf", "gobuster",
+    "sqlmap", "nikto", "ffuf", "gobuster", "hydra", "medusa", "nmap", "masscan", "wfuzz",
+    "feroxbuster", "dirsearch", "wpscan",
 ))
 WRAPPERS = {
     "sudo": (frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T", "-R",
@@ -92,7 +93,10 @@ DB_CHANGES = (
     ("firebase", "database:set"), ("firebase", "database:update"), ("firebase", "database:import"),
     ("supabase", "db", "push"), ("supabase", "db", "reset"), ("supabase", "migration", "up"),
     ("prisma", "migrate", "reset"), ("prisma", "migrate", "deploy"), ("prisma", "db", "push"),
-    ("drizzle-kit", "push"),
+    ("drizzle-kit", "push"), ("dropdb",), ("mysqladmin", "drop"),
+    ("redis-cli", "flushall"), ("redis-cli", "flushdb"),
+    ("gcloud", "sql", "databases", "delete"), ("gcloud", "sql", "instances", "delete"),
+    ("gcloud", "firestore", "databases", "delete"),
 )
 DB_ALIASES = {"firebase-tools": "firebase"}
 # These work on the local database unless one of the options is there.
@@ -100,9 +104,15 @@ DB_LOCAL = {("supabase", "db", "reset"): ("--linked", "--db-url"),
             ("supabase", "migration", "up"): ("--linked", "--db-url")}
 # Options that keep a command from changing a live database. "--dry-run=false" is not one.
 DB_HARMLESS = {"firebase": ("--dry-run",), "supabase": ("--dry-run", "--local")}
+HOST_IS_H = frozenset(("dropdb", "mysqladmin", "redis-cli"))  # -h names a host, not help
 FIREBASE_DATA = frozenset(("firestore", "database", "storage", "dataconnect"))
-SQL_CLIENTS = frozenset(("psql", "mysql", "mariadb"))
-SQL_CHANGE = re.compile(r"\b(?:drop|truncate|delete\s+from)\s+[\w\"\[]", re.I)
+SQL_CLIENTS = frozenset(("psql", "mysql", "mariadb", "mongosh", "mongo"))
+SQL_CHANGE = re.compile(r"(?:\b(?:drop|truncate|delete\s+from)\s+[\w\"\[]"
+                        r"|\b(?:disable|no\s+force)\s+row\s+level\s+security\b"
+                        r"|\.(?:drop|dropDatabase|deleteMany)\s*\()", re.I)
+MCP_CHANGE = re.compile(r"apply_migration|supabase.*(?:reset|merge|delete)_branch|firestore_delete"
+                        r"|(?:drop|reset)[_-]?(?:database|collection|table)|delete[_-]many", re.I)
+MCP_DATABASE = re.compile(r"sql|query|supabase|postgres|database|mongo", re.I)
 # Programs that run the program named in one of their arguments.
 LAUNCHERS = frozenset(("npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "dotenv", "docker",
                        "podman", "docker-compose"))
@@ -117,13 +127,30 @@ CONTAINER_RUNNERS = frozenset(("docker", "podman"))
 CONTAINER_RUN = frozenset(("run", "exec"))
 TARGET_FILE_FLAGS = frozenset(("-l", "-list", "--list", "-iL", "-m", "-r", "-config",
                                "--config", "-request"))
-SCANNER_FILE_FLAGS = {"sqlmap": frozenset(("-c", "-g"))}
+# Scanners whose options differ from TARGET_FILE_FLAGS. nmap -iR picks random targets.
+SCANNER_FILE_FLAGS = {
+    "sqlmap": TARGET_FILE_FLAGS | {"-c", "-g"}, "hydra": ("-M",), "medusa": ("-H",),
+    "nmap": ("-iL", "-iR"), "masscan": ("-iL", "-c", "--conf", "--includefile"), "wfuzz": ("--recipe",),
+    "feroxbuster": ("--stdin", "--resume-from"), "dirsearch": ("-l", "--urls-file", "--stdin"),
+    "wpscan": (),
+}
+# Scanners that take targets as bare words: how many words are targets, and the options
+# that take a value. An option missing here only makes the hook stricter.
+BARE_TARGETS = {
+    "hydra": (1, frozenset(("-l", "-L", "-p", "-P", "-e", "-C", "-o", "-b", "-t", "-T", "-w",
+                            "-W", "-c", "-s", "-x", "-m"))),
+    "nmap": (None, frozenset(("-p", "-oN", "-oX", "-oG", "-oA", "-e", "-g", "--script",
+                              "--script-args", "--top-ports", "--exclude-ports", "--max-rate",
+                              "--min-rate", "--max-retries", "--host-timeout", "--scan-delay"))),
+    "masscan": (None, frozenset(("-p", "--ports", "--rate", "-e", "-oX", "-oJ", "-oL", "-oG"))),
+}
 # The option that names the target, so its value is a host even without a scheme.
 TARGET_FLAGS = {
     "nuclei": ("-u", "-target", "--target"), "sqlmap": ("-u", "--url"),
     "nikto": ("-h", "-host", "--host"), "ffuf": ("-u",), "gobuster": ("-u", "--url"),
     "zap-baseline": ("-t",), "zap-full-scan": ("-t",), "zap-api-scan": ("-t",),
-    "zap": ("-quickurl",), "zaproxy": ("-quickurl",),
+    "zap": ("-quickurl",), "zaproxy": ("-quickurl",), "medusa": ("-h",), "wfuzz": ("-u",),
+    "feroxbuster": ("-u", "--url"), "dirsearch": ("-u", "--url"), "wpscan": ("--url",),
 }
 GIT_ENV_RE = re.compile(r"^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)=")
 GIT_VALUE_OPTS = frozenset(("-c", "--namespace", "--config-env", "--super-prefix"))
@@ -419,13 +446,14 @@ def database_change(argv, body):
     name, args = names[at], argv[at + 1:]
     if name in SQL_CLIENTS:
         found = SQL_CHANGE.search("\n".join(args + [body or ""]))
-        return name + " with DROP, TRUNCATE, or DELETE" if found else None
+        return name + " with a command that removes data or access rules" if found else None
     options = args[:args.index("--")] if "--" in args else args
-    if any(a in ("--help", "-h") + DB_HARMLESS.get(name, ()) for a in options):
+    harmless = ("--help",) + (() if name in HOST_IS_H else ("-h",)) + DB_HARMLESS.get(name, ())
+    if any(a in harmless for a in options):
         return None
     flags = {a.split("=", 1)[0] for a in args}
     for words in DB_CHANGES:
-        rest = iter(args)
+        rest = iter([a.lower() for a in args])
         if words[0] != name or not all(word in rest for word in words[1:]):
             continue
         if words in DB_LOCAL and not flags & set(DB_LOCAL[words]):
@@ -563,10 +591,29 @@ def values(tok):
     return (value if eq and flag.startswith("-") else tok).split(",")
 
 
+def bare_targets(name, args):
+    count, value_opts = BARE_TARGETS.get(name, (0, ()))
+    words, rest = [], iter(args)
+    for a in rest:
+        if a in value_opts:
+            next(rest, None)
+        elif not a.startswith("-"):
+            words.append(a)
+    return words[:count]
+
+
+def strings(value):
+    """Every string inside a JSON value, one per line."""
+    if isinstance(value, (dict, list)):
+        items = value.values() if isinstance(value, dict) else value
+        return "\n".join(map(strings, items))
+    return value if isinstance(value, str) else ""
+
+
 def scan(name, args, pre, stdin, ctx):
     if stdin:
         raise Deny("%s may read its targets from stdin, so they cannot be checked" % name)
-    file_flags = TARGET_FILE_FLAGS | SCANNER_FILE_FLAGS.get(name, frozenset())
+    file_flags = SCANNER_FILE_FLAGS.get(name, TARGET_FILE_FLAGS)
     hosts, urls = [], []
     for tok in pre:
         hosts += [h for h in (piece_host(p, name, False) for p in values(tok)) if h]
@@ -586,6 +633,11 @@ def scan(name, args, pre, stdin, ctx):
                 if not host:
                     raise Deny("%s has a target whose host cannot be checked" % name)
                 urls.append(host)
+    for word in bare_targets(name, args):
+        host = piece_host(word, name, True)
+        if not host:
+            raise Deny("%s has a target whose host cannot be checked" % name)
+        urls.append(host)
     ctx.records.append(("scan", name))
     ctx.records.extend(("host", h) for h in dict.fromkeys(hosts))
     ctx.records.extend(("urlhost", h) for h in dict.fromkeys(urls))
@@ -598,9 +650,14 @@ def check(raw):
         raise Deny("cannot parse hook input: stdin is not JSON")
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_name"), str):
         raise Deny("cannot parse hook input: expected an object with a tool_name")
+    tool_input = payload.get("tool_input")
+    if payload["tool_name"].startswith("mcp__"):
+        tool = payload["tool_name"]
+        change = MCP_CHANGE.search(tool) or (
+            MCP_DATABASE.search(tool) and SQL_CHANGE.search(strings(tool_input)))
+        return [("ask", tool)] if change else []
     if payload["tool_name"] not in ("Bash", "Monitor", "PowerShell"):
         return []
-    tool_input = payload.get("tool_input")
     if payload["tool_name"] == "Monitor" and isinstance(tool_input, dict) \
             and "command" not in tool_input:
         return []  # it watches a websocket and runs nothing
@@ -649,32 +706,57 @@ import os
 import re
 import sys
 
-RULES = tuple((name, re.compile(pattern)) for name, pattern in (
-    ("aws-access-key", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-    ("private-key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ("github-token", r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
-    ("github-pat", r"\bgithub_pat_[A-Za-z0-9_]{22,}"),
-    ("slack-token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-    ("sk-api-key", r"\bsk-[A-Za-z0-9_-]{20,}"),
-    ("stripe-key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
-    ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+# scripts/security_scan.py has the same table; a test keeps them equal.
+SECRETS = tuple((name, hints, re.compile(pattern)) for name, hints, pattern in (
+    ("aws-access-key", ("AKIA", "ASIA"), r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    ("private-key", ("PRIVATE KEY-----",), r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("github-token", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
+    ("github-pat", ("github_pat_",), r"\bgithub_pat_[A-Za-z0-9_]{22,}"),
+    ("gitlab-token", ("glpat-",), r"\bglpat-[A-Za-z0-9_-]{20,}"),
+    ("npm-token", ("npm_",), r"\bnpm_[A-Za-z0-9]{36}\b"),
+    ("slack-token", ("xox",), r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    ("slack-webhook", ("hooks.slack.com",), r"hooks\.slack\.com/services/T\w+/B\w+/\w{20,}"),
+    ("sk-api-key", ("sk-",), r"\bsk-[A-Za-z0-9_-]{20,}"),
+    ("elevenlabs-key", ("sk_",), r"\bsk_[0-9a-f]{40,}\b"),
+    ("groq-key", ("gsk_",), r"\bgsk_[A-Za-z0-9]{40,}"),
+    ("huggingface-token", ("hf_",), r"\bhf_[A-Za-z0-9]{30,}"),
+    ("replicate-token", ("r8_",), r"\br8_[A-Za-z0-9]{30,}"),
+    ("xai-key", ("xai-",), r"\bxai-[A-Za-z0-9]{40,}"),
+    ("stripe-key", ("k_live_", "k_test_"), r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    ("stripe-webhook-secret", ("whsec_",), r"\bwhsec_[A-Za-z0-9+/]{24,}"),
+    ("sendgrid-key", ("SG.",), r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}"),
+    # The token itself has no prefix, so the name next to it has to say what it is.
+    ("twilio-auth-token", ("twilio", "Twilio", "TWILIO"),
+     r"(?i)twilio[a-z_]{0,40}(?:token|secret)[\"\x27]?\s*[:=]\s*[\"\x27]?[0-9a-z]{32}\b"),
+    ("google-oauth-secret", ("GOCSPX-",), r"\bGOCSPX-[A-Za-z0-9_-]{20,}"),
+    # Often a Firebase web key, which is public by design.
+    ("google-api-key", ("AIza",), r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("database-url", ("://",),
+     r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://"
+     r"[^\s:/@\"\x27]{0,200}:[^\s@\"\x27$<{]{1,200}@(?!localhost\b|127\.0\.0\.1\b)"),
+    ("supabase-access-token", ("sbp_",), r"\bsbp_[0-9a-f]{40}\b"),
+    ("supabase-secret-key", ("sb_secret_",), r"\bsb_secret_[A-Za-z0-9_-]{20,}"),
+    # A JWT whose payload holds "service_role", in each of its three base64 alignments.
+    # The lookahead skips the published key of a local Supabase (issuer supabase-demo).
+    ("supabase-service-key", ("eyJ",),
+     r"\beyJ[\w-]{10,200}\.(?!eyJpc3MiOiJzdXBhYmFzZS1kZW1v)[\w-]{0,1000}"
+     r"(?:c2VydmljZV9yb2xl|NlcnZpY2Vfcm9sZ|zZXJ2aWNlX3JvbG)[\w-]{0,1000}\."),
 ))
-# Every match holds one of these. Looking for them first keeps a large commit well
-# inside the hook timeout, after which Claude Code would let the command run.
-HINTS = (b"AKIA", b"ASIA", b"PRIVATE KEY-----", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_",
-         b"github_pat_", b"xox", b"sk-", b"k_live_", b"k_test_", b"AIza")
+# Every match holds a hint. Looking for them first keeps a large commit well inside
+# the hook timeout, after which Claude Code would let the command run.
+HINTED = tuple((hint.encode(), name, rx) for name, hints, rx in SECRETS for hint in hints)
 CHUNK, OVERLAP = 1 << 20, 4096
 
 
 def rule_for(raw):
     # Without its NUL bytes, UTF-16 text reads as ASCII.
     raw = raw.replace(b"\0", b"")
-    if not any(hint in raw for hint in HINTS):
-        return None
-    text = raw.decode("utf-8", "replace")
-    for name, rx in RULES:
-        if rx.search(text):
-            return name
+    text = None
+    for hint, name, rx in HINTED:
+        if hint in raw:
+            text = text or raw.decode("utf-8", "replace")
+            if rx.search(text):
+                return name
     return None
 
 
@@ -793,8 +875,8 @@ blocked_name() {
   local name="${1##*/}" rc=1
   shopt -s nocasematch
   case "$name" in
-    .env.example) rc=1 ;;
-    .env|.env.*|*.pem|*.key) rc=0 ;;
+    .env.example|.env.sample|.env.template|example.env|sample.env|template.env) rc=1 ;;
+    .env.*|*.env|*.pem|*.key) rc=0 ;;
   esac
   shopt -u nocasematch
   return "$rc"
@@ -811,7 +893,7 @@ check_names() {
   local name
   while IFS= read -r -d '' name; do
     if [[ -n "$name" ]] && blocked_name "$name"; then
-      deny "$2 would add $name, a file that must stay out of git (.env, .env.*, *.pem, *.key)"
+      deny "$2 would add $name, a file that must stay out of git (.env, .env.*, *.env, *.pem, *.key)"
     fi
   done < "$1"
 }

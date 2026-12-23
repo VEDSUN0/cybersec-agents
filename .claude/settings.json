@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Monitor|PowerShell",
+        "matcher": "Bash|Monitor|PowerShell|mcp__.*",
         "hooks": [
           {
             "type": "command",

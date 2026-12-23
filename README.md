@@ -81,12 +81,12 @@ None of the agents has a file-editing tool. Three of them can run shell commands
 
 ## The commit guard
 
-A hook checks each shell command Claude runs. It blocks:
+A hook checks each shell command and MCP call Claude makes. It blocks:
 
-- a `git commit` or `git push` that would add a password file (`.env`, `*.pem`, `*.key`) or something that looks like a key or token;
-- an attack tool, such as sqlmap or nuclei, aimed at anything but your staging site.
+- a `git commit` or `git push` that would add a password file (`.env`, `prod.env`, `*.pem`, `*.key`) or something that looks like a key or token;
+- a known attack tool, such as sqlmap, nuclei, nmap, or hydra, aimed at anything but your staging site.
 
-It asks you first, and does not block, when Claude runs a command that can change a live database: `firebase deploy` with database or storage rules, `supabase db push`, `prisma migrate deploy` or `reset`, `prisma db push`, `drizzle-kit push`, and `psql` or `mysql` with `DROP`, `TRUNCATE`, or `DELETE`. It does not know other migration tools, or SQL inside a file. With nobody there to answer, as in `claude -p`, the command does not run.
+It asks you first, and does not block, when Claude runs a command that can change a live database: `firebase deploy` with database or storage rules, `supabase db push`, `prisma migrate deploy` or `reset`, `prisma db push`, `drizzle-kit push`, `dropdb`, `mysqladmin drop`, `redis-cli FLUSHALL`, `gcloud` deleting a database, and `psql`, `mysql`, or `mongosh` with a command that drops or deletes data or turns off row-level security. It also asks before an MCP database tool, such as Supabase's, does one of these or applies a migration. It does not know other migration tools, SQL inside a file, or an `UPDATE` that changes the wrong rows. With nobody there to answer, as in `claude -p`, the command does not run.
 
 If it cannot tell what a commit, push, or attack command does, it blocks it. It sees only commands Claude runs, not ones you type in your own terminal, and it cannot see inside scripts or git aliases. It catches mistakes; it is not a sandbox against someone trying to get around it. If gitleaks is already on your computer, the hook uses it too.
 
@@ -96,7 +96,7 @@ A Firebase web key looks like a Google API key, so the hook blocks it even thoug
 
 The agents work out what your project uses. To set it yourself, or to test a staging site, run `bash scripts/setup.sh` in your project and answer the questions. It writes `security-config.yaml`, which stays out of git.
 
-`/security-check staging` sends a small number of test requests to `staging_url`. Get the site owner's written permission first. Hosts under `production_domains` are always refused. If staging shares a domain with production, list the production hosts one by one, because `*.example.com` also covers `staging.example.com`.
+`/security-check staging` sends a small number of test requests to `staging_url`. Get the site owner's written permission first. Hosts under `production_domains` are always refused, and if that list is empty, only `localhost` can be tested. If staging shares a domain with production, list the production hosts one by one, because `*.example.com` also covers `staging.example.com`.
 
 To stop a false alarm from coming back, copy `known-safe.example.yaml` to `known-safe.yaml`, fill in an entry, and commit it. Every entry needs a reason and an end date.
 
