@@ -12,8 +12,8 @@ project:
   # Display name used in report headers.
   name: "example-app"
 
-  # Tech stacks found in the repo. Agents pick scanners and rule packs from
-  # this list (for example dependency audit for js_ts, gosec for go).
+  # Tech stacks found in the repo. run-scans.sh picks semgrep rule packs
+  # from this list (for example p/golang for go).
   # Allowed ids: js_ts, python, go, dotnet, ruby, docker, terraform.
   detected_stacks:
     - "js_ts"

@@ -87,7 +87,7 @@ pin_asset=""
 pin_sha=""
 pin_member=""
 
-# shellcheck disable=SC2317  # run by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # run by the EXIT trap
 cleanup() { if [[ -n "$work" ]]; then rm -rf -- "$work"; fi; }
 trap cleanup EXIT
 

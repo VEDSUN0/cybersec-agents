@@ -81,7 +81,7 @@ Start Claude Code with `security-lead` as the main agent:
 claude --agent security-lead
 ```
 
-As the main agent, `security-lead` starts the specialists in parallel. If another session starts it as a subagent, it cannot start agents of its own, so it does their reviews itself, one after another.
+As the main agent, `security-lead` starts the specialists in parallel. It can also do this when another session starts it as a subagent, unless it is at Claude Code's nesting limit (`CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`). There it has no Agent tool, so it does their reviews itself, one after another.
 
 | Agent | Model | Runs when |
 | --- | --- | --- |

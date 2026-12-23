@@ -47,7 +47,7 @@ import yaml
 
 # name -> (model, tools). Least privilege: no agent may write or edit files.
 EXPECTED = {
-    "security-lead": ("opus", ["Task", "Read", "Grep", "Glob", "Bash"]),
+    "security-lead": ("opus", ["Agent", "Read", "Grep", "Glob", "Bash"]),
     "appsec-scanner": ("sonnet", ["Read", "Grep", "Glob", "Bash"]),
     "auth-logic-auditor": ("opus", ["Read", "Grep", "Glob"]),
     "widget-ai-auditor": ("sonnet", ["Read", "Grep", "Glob", "Bash"]),

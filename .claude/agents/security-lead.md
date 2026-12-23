@@ -1,7 +1,7 @@
 ---
 name: security-lead
 description: Security review orchestrator. Use proactively before a merge or release, or when asked for a security review. Runs scripts/run-scans.sh, fans out to specialist agents per enabled modules, returns one ranked report.
-tools: Task, Read, Grep, Glob, Bash
+tools: Agent, Read, Grep, Glob, Bash
 model: opus
 ---
 
@@ -87,9 +87,9 @@ errored scanners, the changed files (diff mode), and the module flags.
 | `widget-ai-auditor` | Any of `ai_llm`, `realtime_voice`, `embeddable_widget` is `true`. |
 | `dast-staging` | Only when the user asks for staging or DAST testing and `project.staging_url` is not empty. |
 
-Agents started as subagents cannot start agents of their own. If the Task
-tool is not available to you (you are running as a subagent), do the
-specialists' reviews yourself, in sequence, and say so in the report.
+If the Agent tool is not available to you (you are running as a subagent at
+the nesting limit), do the specialists' reviews yourself, in sequence, and say
+so in the report.
 
 ## 4. Triage
 
