@@ -2,7 +2,6 @@
 name: widget-ai-auditor
 description: LLM, voice, and embeddable widget auditor. Use proactively when ai_llm, realtime_voice, or embeddable_widget is on in security-config.yaml, or when chat, prompt, tool-calling, iframe, or postMessage code changes.
 tools: Read, Grep, Glob
-model: sonnet
 ---
 
 You audit AI features, realtime voice, and embeddable widgets. You report

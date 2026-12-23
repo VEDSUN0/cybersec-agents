@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validates the subagent definitions in .claude/agents/. No network.
-# Each file needs YAML frontmatter with name, description, tools, and model,
-# a name equal to its file name, the model and tools this repo assigns it, a
+# Each file needs YAML frontmatter with name, description, and tools, no model
+# (the user chooses it), a name equal to its file name, the tools this repo assigns it, a
 # description under 250 characters, a prompt body, and no secrets or
 # placeholders. Negative cases copy the real agents, break one thing, and
 # check that the validator rejects it.
@@ -45,18 +45,17 @@ import sys
 
 import yaml
 
-# name -> (model, tools). Least privilege: no agent may write or edit files.
+# name -> tools. Least privilege: no agent may write or edit files.
 EXPECTED = {
-    "security-lead": ("opus", ["Agent", "Read", "Grep", "Glob", "Bash"]),
-    "database-auditor": ("opus", ["Read", "Grep", "Glob"]),
-    "cloud-auditor": ("sonnet", ["Read", "Grep", "Glob"]),
-    "appsec-scanner": ("sonnet", ["Read", "Grep", "Glob", "Bash"]),
-    "auth-logic-auditor": ("opus", ["Read", "Grep", "Glob"]),
-    "widget-ai-auditor": ("sonnet", ["Read", "Grep", "Glob"]),
-    "dast-staging": ("sonnet", ["Read", "Bash"]),
+    "security-lead": ["Agent", "Read", "Grep", "Glob", "Bash"],
+    "database-auditor": ["Read", "Grep", "Glob"],
+    "cloud-auditor": ["Read", "Grep", "Glob"],
+    "appsec-scanner": ["Read", "Grep", "Glob", "Bash"],
+    "auth-logic-auditor": ["Read", "Grep", "Glob"],
+    "widget-ai-auditor": ["Read", "Grep", "Glob"],
+    "dast-staging": ["Read", "Bash"],
 }
-MODELS = ("opus", "sonnet")
-REQUIRED = ("name", "description", "tools", "model")
+REQUIRED = ("name", "description", "tools")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 MAX_DESCRIPTION = 250
 
@@ -134,11 +133,9 @@ def check_agent(path):
         raise ValueError("name %s does not match file name %s.md" % (name, stem))
     if name not in EXPECTED:
         raise ValueError("unexpected agent: %s" % (name,))
-    model, tools = EXPECTED[name]
-    if meta["model"] not in MODELS:
-        raise ValueError("model must be one of %s" % (", ".join(MODELS),))
-    if meta["model"] != model:
-        raise ValueError("model is %s, want %s" % (meta["model"], model))
+    tools = EXPECTED[name]
+    if "model" in meta:
+        raise ValueError("model is set, but the user chooses the model")
     description = meta["description"]
     if len(description) >= MAX_DESCRIPTION:
         raise ValueError("description is %d characters, must be under %d"
@@ -319,11 +316,11 @@ run_test "the seven repo agents are valid" repo_agents_valid
 run_test "agents checked out with CRLF line endings are valid" crlf_agents_valid
 run_test "rejects a file without frontmatter" mutated security-lead.md '1d' \
   "security-lead.md: file must start with a --- frontmatter line"
-run_test "rejects frontmatter with no closing line" mutated security-lead.md '6d' \
+run_test "rejects frontmatter with no closing line" mutated security-lead.md '5d' \
   "security-lead.md: frontmatter has no closing --- line"
-run_test "rejects invalid YAML" mutated security-lead.md 's/^model: opus$/model: [opus/' \
+run_test "rejects invalid YAML" mutated security-lead.md 's/^tools: .*/tools: [Read/' \
   "security-lead.md: invalid YAML frontmatter"
-run_test "rejects a duplicate key" mutated auth-logic-auditor.md '/^model: /a\
+run_test "rejects a duplicate key" mutated auth-logic-auditor.md '/^tools: /a\
 tools: Read, Grep, Glob, Bash' "auth-logic-auditor.md: invalid YAML frontmatter: duplicate key: tools"
 run_test "rejects a missing tools field" mutated appsec-scanner.md '/^tools: /d' \
   "appsec-scanner.md: missing field: tools"
@@ -331,10 +328,8 @@ run_test "rejects an empty description" mutated appsec-scanner.md 's/^descriptio
   "appsec-scanner.md: field description must be a non-empty string"
 run_test "rejects a name that does not match the file name" mutated dast-staging.md \
   's/^name: dast-staging$/name: dast-live/' "name dast-live does not match file name dast-staging.md"
-run_test "rejects an unknown model" mutated widget-ai-auditor.md 's/^model: sonnet$/model: haiku/' \
-  "widget-ai-auditor.md: model must be one of opus, sonnet"
-run_test "rejects the wrong model for an agent" mutated auth-logic-auditor.md \
-  's/^model: opus$/model: sonnet/' "auth-logic-auditor.md: model is sonnet, want opus"
+run_test "rejects an agent that sets its own model" mutated widget-ai-auditor.md '/^tools: /a\
+model: opus' "widget-ai-auditor.md: model is set, but the user chooses the model"
 run_test "rejects a description over 250 characters" long_description
 run_test "rejects a description that is not proactive" mutated dast-staging.md \
   's/^description: .*/description: Runs staging scans./' "must say when to use the agent proactively"
@@ -342,7 +337,7 @@ run_test "rejects a tool the agent may not have" mutated auth-logic-auditor.md \
   's/^tools: .*/tools: Read, Grep, Glob, Write/' "auth-logic-auditor.md: tools are Read, Grep, Glob, Write"
 run_test "rejects a repeated tool" mutated dast-staging.md 's/^tools: .*/tools: Read, Bash, Bash/' \
   "dast-staging.md: tools must be a comma-separated list"
-run_test "rejects an empty prompt body" mutated appsec-scanner.md "7,\$d" \
+run_test "rejects an empty prompt body" mutated appsec-scanner.md "6,\$d" \
   "appsec-scanner.md: prompt body is empty"
 run_test "rejects a secret without printing it" secret_in_body
 run_test "rejects placeholder text" mutated security-lead.md "\$a\\

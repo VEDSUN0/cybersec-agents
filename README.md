@@ -19,7 +19,7 @@ There is nothing else to download. It uses Claude Code, bash, git, and Python 3,
 
 Commit the new files so your whole team has the commands. To update, pull this repo and run `deploy.sh` again. It replaces only files that nobody edited.
 
-On Windows, run these in Git Bash. For Opus 5.6 and Sonnet 5.6, use Claude Code 2.1.354 or later.
+On Windows, run these in Git Bash.
 
 ## Commands
 
@@ -61,17 +61,21 @@ To test a voice assistant by talking to it, use the [voice attack tests](docs/vo
 
 ## The agents
 
-| Agent | Model | Job |
-| --- | --- | --- |
-| `security-lead` | opus | Runs the built-in scan, starts the others, and writes one report |
-| `database-auditor` | opus | Database rules, permissions, and stored data |
-| `auth-logic-auditor` | opus | Login, access control, and API keys |
-| `appsec-scanner` | sonnet | Common code flaws, secrets, and packages |
-| `widget-ai-auditor` | sonnet | AI chat, voice, and widgets |
-| `cloud-auditor` | sonnet | Firebase and Google Cloud |
-| `dast-staging` | sonnet | Live tests of a staging site, only when you ask |
+| Agent | Job |
+| --- | --- |
+| `security-lead` | Runs the built-in scan, starts the others, and writes one report |
+| `database-auditor` | Database rules, permissions, and stored data |
+| `auth-logic-auditor` | Login, access control, and API keys |
+| `appsec-scanner` | Common code flaws, secrets, and packages |
+| `widget-ai-auditor` | AI chat, voice, and widgets |
+| `cloud-auditor` | Firebase and Google Cloud |
+| `dast-staging` | Live tests of a staging site, only when you ask |
 
-`opus` and `sonnet` always mean Claude Code's current versions: Opus 5.6 and Sonnet 5.6 as of December 2026.
+### Choose the model
+
+The agents run on the model you are using, whether that is Fable, Opus, Sonnet, or Haiku. To change it, type `/model` before you run a command. A smaller model costs less and may miss more, so consider a stronger one for `/security-check full`.
+
+To run the agents on a different model from your chat, start Claude Code with `CLAUDE_CODE_SUBAGENT_MODEL` set, for example `CLAUDE_CODE_SUBAGENT_MODEL=haiku claude`. `/security-fix` always runs on your chat's model.
 
 None of the agents has a file-editing tool. Three of them can run shell commands, and their instructions forbid changing files. That is a rule they follow, not a sandbox.
 
