@@ -12,8 +12,7 @@ project:
   # Display name used in report headers.
   name: "example-app"
 
-  # Tech stacks found in the repo. The agents use it
-  # from this list (for example p/golang for go).
+  # Tech stacks found in the repo, so the agents know what to look for.
   # Allowed ids: js_ts, python, go, dotnet, ruby, docker, terraform.
   detected_stacks:
     - "js_ts"

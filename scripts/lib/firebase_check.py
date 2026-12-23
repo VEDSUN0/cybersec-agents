@@ -1,9 +1,9 @@
 """Firebase checks for scripts/security_scan.py. Standard library only.
 
 check_files({relative path: full path}) reads every *.rules file, Realtime
-Database rules file, and firebase.json among those files and returns findings.
-It raises CheckError when a file cannot be parsed: a rules file that was not
-checked must not look like a clean one.
+Database rules file, and firebase.json among those files and returns findings
+and errors. An error names a file that could not be parsed: a rules file that
+was not checked must not look like a clean one.
 
 This finds rules that are open by construction. It cannot tell whether a
 condition is correct; the database-auditor agent reviews that.
@@ -18,6 +18,7 @@ TOKEN_RE = re.compile(
     r"\bmatch\s+(?P<path>/\S*)\s*\{"
     r"|\ballow\s+(?P<methods>[a-z]+(?:\s*,\s*[a-z]+)*)\s*(?::\s*if\b(?P<cond>[^;]*))?;"
     r"|(?P<open>\{)|(?P<close>\})")
+ALLOW_RE = re.compile(r"(?<![\w.])allow\s+[a-z]")
 EXPIRY_RE = re.compile(r"^(?:request\.time|now)<[^&|]*$")
 SIGNED_IN = frozenset(("request.auth!=null", "request.auth.uid!=null", "auth!=null",
                        "auth.uid!=null"))
@@ -39,9 +40,7 @@ def strip_comments(text):
 
 def openness(cond):
     """open, expiring, signed-in, or None for a condition that needs a human."""
-    flat = re.sub(r"\s+", "", cond)
-    while flat.startswith("(") and flat.endswith(")") and ")" not in flat[1:-1]:
-        flat = flat[1:-1]
+    flat = re.sub(r"\s+", "", cond).strip("()")
     if flat == "true":
         return "open"
     if EXPIRY_RE.match(flat):
@@ -75,7 +74,7 @@ def check_rules(text, path):
     text = strip_comments(text)
     if not re.search(r"\bservice\s+(?:cloud\.firestore|firebase\.storage)\b", text):
         return []
-    out, stack = [], []
+    out, stack, allows = [], [], 0
     for token in TOKEN_RE.finditer(text):
         if token.group("path"):
             stack.append(token.group("path"))
@@ -86,6 +85,7 @@ def check_rules(text, path):
                 raise CheckError("%s: unbalanced braces" % path)
             stack.pop()
         else:
+            allows += 1
             methods = set(re.split(r"\s*,\s*", token.group("methods")))
             cond = token.group("cond")
             kind = "open" if cond is None else openness(cond)
@@ -100,6 +100,8 @@ def check_rules(text, path):
                         out.append(item)
     if stack:
         raise CheckError("%s: unbalanced braces" % path)
+    if allows != len(ALLOW_RE.findall(text)):
+        raise CheckError("%s: an allow rule could not be read; is a semicolon missing?" % path)
     return out
 
 
@@ -168,24 +170,35 @@ def read(full, path):
         raise CheckError("%s: %s" % (path, type(exc).__name__))
 
 
+def check_config(text, path):
+    """Return the findings in a firebase.json, and the database rules files it names."""
+    config = parse_json(text, path)
+    if not isinstance(config, dict):
+        raise CheckError("%s: expected an object" % path)
+    named = set()
+    for entry in as_objects(config.get("database")):
+        rules = os.path.normpath(os.path.join(os.path.dirname(path), str(entry.get("rules", ""))))
+        named.add(rules.replace(os.sep, "/"))
+    return check_hosting(config, path), named
+
+
 def check_files(files):
-    """files: {path relative to the project, with /: full path}"""
-    out, rtdb = [], {p for p in files if p.rsplit("/", 1)[-1] == "database.rules.json"}
+    """files: {path relative to the project, with /: full path}. Returns (findings, errors)."""
+    out, errors = [], []
+    rtdb = {p for p in files if p.rsplit("/", 1)[-1] == "database.rules.json"}
     for path in sorted(files):
-        if path.rsplit("/", 1)[-1] != "firebase.json":
-            continue
-        config = parse_json(read(files[path], path), path)
-        if not isinstance(config, dict):
-            raise CheckError("%s: expected an object" % path)
-        out += check_hosting(config, path)
-        for entry in as_objects(config.get("database")):
-            rules = os.path.normpath(os.path.join(os.path.dirname(path), str(entry.get("rules", ""))))
-            rules = rules.replace(os.sep, "/")
-            if rules in files:
-                rtdb.add(rules)
+        if path.rsplit("/", 1)[-1] == "firebase.json":
+            try:
+                found, named = check_config(read(files[path], path), path)
+                out += found
+                rtdb |= named
+            except CheckError as exc:
+                errors.append(str(exc))
     for path in sorted(files):
-        if path in rtdb:
-            out += check_rtdb(read(files[path], path), path)
-        elif path.endswith(".rules"):
-            out += check_rules(read(files[path], path), path)
-    return out
+        check = check_rtdb if path in rtdb else check_rules if path.endswith(".rules") else None
+        if check:
+            try:
+                out += check(read(files[path], path), path)
+            except CheckError as exc:
+                errors.append(str(exc))
+    return out, errors

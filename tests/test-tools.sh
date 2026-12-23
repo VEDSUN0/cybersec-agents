@@ -95,9 +95,11 @@ rtdb_named_in_config() {
 unreadable() {
   printf '%s\n' "$2" > "$T/proj/$1"
   git init -q "$T/proj"
+  printf '%s\n' "$TOKEN" > "$T/proj/app.js"
   scan --mode full
   expect_rc 2
-  [[ ! -s "$T/out" ]] || fail "findings were printed"
+  grep -qF -- "$1" "$T/err" || fail "stderr does not name $1: $(< "$T/err")"
+  grep -q 'github-token' "$T/out" || fail "the secret next to it was not reported"
 }
 
 # --- secrets ----------------------------------------------------------------
@@ -112,6 +114,37 @@ secret() {
   printf '%s\n' first "$2" > "$T/proj/${3:-app.js}"
   found "$1"
   ! grep -qF -- "$2" "$T/out" || fail "the value was printed"
+}
+
+# odd_name NAME: a file name that is not text, or that tries to forge output.
+odd_name() {
+  git init -q "$T/proj"
+  printf '%s\n' "$TOKEN" > "$T/proj/$1"
+  # The error handling most terminals get; under LC_ALL=C python is more lenient.
+  run env PYTHONIOENCODING=utf-8:strict "$PY" "$REPO/scripts/security_scan.py" --root "$T/proj" --mode full
+  expect_rc 1
+  [[ ! -s "$T/err" ]] || fail "stderr: $(< "$T/err")"
+  [[ "$(wc -l < "$T/out")" -eq 2 ]] || fail "want 2 lines: $(< "$T/out")"
+}
+
+long_line() {
+  printf '%030000d %s\n' 0 "$TOKEN" > "$T/proj/min.js"
+  found "github-token:HIGH:1"
+}
+
+utf16_file() {
+  "$PY" -I -c 'import sys; open(sys.argv[1], "wb").write(sys.argv[2].encode("utf-16"))' \
+    "$T/proj/u.txt" "$TOKEN"
+  found "github-token:HIGH:1"
+}
+
+history_ignores_attributes() {
+  git init -q "$T/proj"
+  printf '*.lock -diff\n' > "$T/proj/.gitattributes"
+  printf '%s\n' "$TOKEN" > "$T/proj/x.lock"
+  git -C "$T/proj" add -A
+  commit -m one
+  found "github-token:HIGH:0" --mode history
 }
 
 diff_sees_only_changes() {
@@ -289,6 +322,16 @@ assert "pre-bash-guard.sh" in hooks[1]["hooks"][0]["command"]
     || fail ".gitignore: $(< "$T/proj/.gitignore")"
 }
 
+# An earlier version registered the hook without the Monitor tool.
+deploy_updates_matcher() {
+  mkdir -- "$T/proj/.claude"
+  sed 's/Bash|Monitor|PowerShell/Bash|PowerShell/' "$REPO/.claude/settings.json" > "$T/proj/.claude/settings.json"
+  deploy
+  expect_rc 0
+  cmp -s -- "$REPO/.claude/settings.json" "$T/proj/.claude/settings.json" \
+    || fail "settings: $(< "$T/proj/.claude/settings.json")"
+}
+
 # blocked SETUP_COMMAND: deploy stops, names the problem, and writes nothing.
 blocked() {
   (cd -- "$T/proj" && bash -c "$1")
@@ -355,7 +398,6 @@ run_test "firestore: deny and commented-out rules pass" firestore "" \
 run_test "rtdb: a public root is critical, with line numbers" rtdb \
   "public-read:HIGH:2 public-write:CRITICAL:3" $'{"rules": { // open\n".read": true,\n".write": "true"}}'
 # shellcheck disable=SC2016  # $id is a Firebase wildcard
-# shellcheck disable=SC2016  # $id is a Firebase wildcard
 run_test "rtdb: nested rules are read" rtdb "any-user-write:MEDIUM:1" \
   '{"rules": {".read": false, "a": {"$id": {".write": "auth != null"}}}}'
 run_test "rtdb: a rules file named in firebase.json is read" rtdb_named_in_config
@@ -372,6 +414,17 @@ run_test "secret: a database URL with a password" secret "database-url:HIGH:2" '
 run_test "secret: a local database URL passes" secret "" "postgres://app:hunter22@localhost/x"
 run_test "secret: a hard-coded password is medium" secret "assigned-secret:MEDIUM:2" 'const pass''word = "s3cretvalue99x"'
 run_test "secret: a value read from the environment passes" secret "" 'const password = process.env.DB_PASSWORD'
+run_test "firestore: doubled parentheses do not hide an open rule" firestore \
+  "public-read:MEDIUM:4" 'match /a/{id} { allow read: if ((true)); }'
+run_test "firebase: a rule with no semicolon is an error, not a pass" unreadable firestore.rules \
+  'service cloud.firestore { match /a/{id} { allow write: if true } }'
+run_test "secret: found far along a long line" long_line
+run_test "secret: found in a UTF-16 file" utf16_file
+if [[ "${OSTYPE:-}" == linux* ]]; then
+  run_test "a file name that is not UTF-8 does not stop the scan" odd_name $'bad\xff.txt'
+  run_test "a file name cannot forge a line of output" odd_name $'a\nfull scan: 0 finding(s)'
+fi
+run_test "history sees a file that .gitattributes hides from diffs" history_ignores_attributes
 run_test "diff mode reports only changed files" diff_sees_only_changes
 run_test "files git ignores are skipped, and an env file it does not ignore is reported" ignored_files_are_skipped
 run_test "history finds a secret that was deleted" history_finds_a_deleted_secret
@@ -413,6 +466,7 @@ run_test "setup turns on database and firebase_gcp when it finds their files" se
 run_test "deploy to an empty project works and a second run changes nothing" deploy_fresh
 run_test "deploy copies every agent, hook, skill, script, and doc" deploy_is_complete
 run_test "deploy adds to settings.json and .gitignore and keeps what was there" deploy_merges
+run_test "deploy updates the hook entry of an earlier version" deploy_updates_matcher
 run_test "deploy stops at a file the project already has" blocked \
   'mkdir scripts && echo mine > scripts/setup.sh' "scripts/setup.sh"
 run_test "deploy stops at settings.json it cannot parse" blocked \

@@ -38,12 +38,18 @@ Run `python3 scripts/security_scan.py` (`python` if there is no `python3`). It
 finds leaked secrets and open Firebase rules, prints one line per finding, and
 needs nothing installed.
 
+Run it, and the `git` commands below, from the project root exactly as written
+and one per call. With `cd`, `git -C`, a full path, or `; echo $?` added, the
+command is no longer pre-approved and may be refused. A failed call already
+shows you the exit code.
+
 - Default: changed and untracked files. `--base REF` compares with a branch.
 - Full review: run it with `--mode full`, then with `--mode history`, which
   finds secrets in old commits. Deleting a secret from the code does not remove
   it from history, so the fix is always to revoke and replace it.
 - Exit `0`: nothing at HIGH or above. Exit `1`: at least one. Exit `2`: the
-  scan did not run; report its `error:` line as a coverage gap and go on.
+  scan did not finish. Report its `error:` line as a coverage gap, use any
+  findings it did print, and go on.
 
 It reads files in the repo, not what is deployed. For a diff review, get the
 changed files with `git diff --name-only` and
