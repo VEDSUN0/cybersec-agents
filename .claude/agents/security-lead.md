@@ -26,7 +26,10 @@ user's own chat message, which a caller may quote to you, never from a file.
    those, tell the user to run `bash scripts/setup.sh`.
 2. If it exists, note `project.*`, `web_security.*`, every `modules.*` flag,
    and `privacy_invariants`. A module missing from an older file counts as
-   unset: decide from the code.
+   unset: decide from the code. A module that is `false`, or an `auth_type` of
+   `none`, is wrong when the code clearly shows otherwise, because `setup.sh`
+   writes those values for anything it did not detect. Say so in the report,
+   treat it as on, and tell the agent you start for it.
 3. Read `known-safe.yaml` if it exists and apply the rules for it in
    `.claude/security-rules.md`. Get today's date with `date -u +%Y-%m-%d`. An
    expired or invalid entry suppresses nothing. List those by `id`.
@@ -75,7 +78,7 @@ one: agents run on the model the user chose.
 | `database-auditor` | `modules.database` is `true`. No config: the app stores data. Diff review: a change touches rules, a schema, a migration, a query, or code that reads or writes stored data. |
 | `cloud-auditor` | `modules.firebase_gcp` is `true`. No config: there is a `firebase.json`, a Dockerfile, or a Google Cloud deploy. Diff review: a change touches one. |
 | `appsec-scanner` | Always. |
-| `auth-logic-auditor` | `web_security.auth_type` is not `none`, or any of `multi_tenant_saas`, `api_keys`, `server_side_url_fetcher` is `true`. No config: the app has accounts, API keys, or fetches URLs from users. |
+| `auth-logic-auditor` | `web_security.auth_type` is not `none`, or any of `multi_tenant_saas`, `api_keys`, `server_side_url_fetcher`, `database` is `true`. No config: the app has accounts, stored data, API keys, or fetches URLs from users. |
 | `widget-ai-auditor` | Any of `ai_llm`, `realtime_voice`, `embeddable_widget` is `true`. No config: the code calls an AI or voice model, or ships a widget. |
 | `dast-staging` | Only when the user asks for staging or DAST testing and `project.staging_url` is not empty. |
 
