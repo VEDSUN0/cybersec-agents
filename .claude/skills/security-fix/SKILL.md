@@ -59,6 +59,11 @@ lacks and needs:
 - Add a test that makes the attack and fails without the fix, plus one that
   shows normal use still works. Use the project's own test setup. If it has
   none, do not install one: give the steps to check by hand.
+- For database rules or row-level security, test both allow and deny: the
+  owner, another user or tenant, and someone signed out. Test Firebase rules in
+  the Firebase emulator with `@firebase/rules-unit-testing`. Test row-level
+  security as the role the app connects with, because a superuser, and by
+  default the table owner, skips the policies.
 - Run the tests that cover what you changed.
 - Run `python3 scripts/security_scan.py` (`python` if there is no `python3`).
 

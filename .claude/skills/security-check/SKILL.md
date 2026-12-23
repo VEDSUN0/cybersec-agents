@@ -12,7 +12,8 @@ Run a security review of this repository. What the user asked for: "$ARGUMENTS"
 - Empty: a diff review of changed and untracked files.
 - `base REF`: a diff review of everything since that branch or commit.
 - `full`: a first audit of the whole repo, database first, with git history.
-- `database`: only `database-auditor`, over the whole repo.
+- `database`: only `database-auditor` and the data access sections (2 and 5) of
+  `auth-logic-auditor`, over the whole repo.
 - `cloud`: only `cloud-auditor`, over the whole repo.
 - `voice`: only `widget-ai-auditor`, over the whole repo.
 - `staging`: the user is asking for active tests of `project.staging_url`.

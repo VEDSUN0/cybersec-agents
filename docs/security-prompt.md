@@ -19,12 +19,12 @@ Review the uncommitted changes, or the file or feature I name. Follow each reque
 
 Check the database and its access rules first, then:
 
-1. **Access:** can one user read or change another user's data by changing an ID? Is every check on the server? Can a user set fields such as `role`, `plan`, or `owner`?
-2. **Database rules:** is anything open to everyone, or to anyone who is signed in? Do server routes that skip the rules do their own checks?
+1. **Access:** can one user read or change another user's data by changing an ID? Is every check on the server? Can a user set fields such as `role`, `plan`, or `owner`? Can parallel requests spend the same credit twice? Do responses return more fields or rows than the caller needs?
+2. **Database rules:** is anything open to everyone, or to anyone who is signed in? Do server routes that skip the rules do their own checks? For each collection or table the changes use, read the rule that covers it, even if that rule did not change.
 3. **Login:** rate limits, password hashing, reset tokens, sessions, and error messages that reveal who has an account.
 4. **Injection:** user input that reaches SQL, a shell, a file path, HTML, or a template.
 5. **Secrets:** keys in code, logs, browser bundles, containers, or AI prompts.
-6. **AI and voice:** outside text or speech that can make the model leak data or use a tool. Permissions must be checked in the tool, not in the prompt. Limits must be on the server.
+6. **AI and voice:** outside text or speech that can make the model leak data or use a tool. Permissions must be checked in the tool, not in the prompt. Document search and SQL written by the model must be limited to the caller's own data by the database or the server. Limits must be on the server.
 7. **Requests the server makes:** can a user point it at an internal address?
 8. **Cloud and web setup:** public services, broad roles, containers that run as root, missing security headers, and open CORS.
 9. **Packages:** outdated or suspicious dependencies. You may not know recent flaws, so suggest the project's own audit command, such as `npm audit`.
@@ -35,4 +35,4 @@ Start with one line: no blocking problems found, or fix these first. Then list f
 
 ## How to fix
 
-Say what you will change, then fix the cause on the server or in the rules. Keep the change small and add no dependency without asking. Add a test that makes the attack and fails without the fix, and run the tests. Then tell me what changed, what is still open, and anything I must do myself, such as replacing a leaked key.
+Say what you will change, then fix the cause on the server or in the rules. Keep the change small and add no dependency without asking. Add a test that makes the attack and fails without the fix, and run the tests. For database rules, test that the owner is allowed and that another user and a signed-out visitor are denied. Then tell me what changed, what is still open, and anything I must do myself, such as replacing a leaked key.

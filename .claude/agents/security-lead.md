@@ -63,14 +63,16 @@ whether the code makes up for a weak rule or relies on one. Then start the
 rest in one message, so they run in parallel. In a diff review, start every
 agent that applies in one message.
 
-If the user names one area (database, cloud, voice), start only that agent. Give
+If the user names one area, start only its agents: `cloud-auditor` for cloud,
+`widget-ai-auditor` for voice, and for database both `database-auditor` and
+`auth-logic-auditor`, telling the second to run only sections 2 and 5. Give
 each one the scan output, the scope, the changed files (diff review), and the
 modules that apply. Do not set a model when you start one, unless the user named
 one: agents run on the model the user chose.
 
 | Agent | Start it when |
 | --- | --- |
-| `database-auditor` | `modules.database` is `true`. No config: the app stores data. Diff review: a change touches rules, a schema, a migration, or a query. |
+| `database-auditor` | `modules.database` is `true`. No config: the app stores data. Diff review: a change touches rules, a schema, a migration, a query, or code that reads or writes stored data. |
 | `cloud-auditor` | `modules.firebase_gcp` is `true`. No config: there is a `firebase.json`, a Dockerfile, or a Google Cloud deploy. Diff review: a change touches one. |
 | `appsec-scanner` | Always. |
 | `auth-logic-auditor` | `web_security.auth_type` is not `none`, or any of `multi_tenant_saas`, `api_keys`, `server_side_url_fetcher` is `true`. No config: the app has accounts, API keys, or fetches URLs from users. |

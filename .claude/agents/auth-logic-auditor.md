@@ -20,8 +20,10 @@ modules apply; otherwise decide from the code. `web_security.auth_type` and
 `web_security.login_endpoints` tell you where authentication lives.
 `modules.multi_tenant_saas`, `modules.api_keys`, and
 `modules.server_side_url_fetcher` turn on sections 2, 4, and 3. Section 1
-always applies unless `auth_type` is `none`. If the caller names changed
-files, start there and follow the calls in both directions.
+always applies unless `auth_type` is `none`. Section 5 always applies. If the
+caller names the sections to run, run those and no others, whatever the config
+says. If the caller names changed files, start there and follow the calls in
+both directions.
 
 Find the code with Grep and Glob: route definitions, middleware, auth guards,
 ORM models, and every handler under the login endpoints. Read whole handlers,
@@ -101,6 +103,21 @@ link previews, scrapers, importers, image proxies, PDF renderers):
   redeem it.
 - Keys and tokens never reach logs, analytics, or error trackers
   (`privacy_invariants`).
+
+## 5. Balances and returned data
+
+- Credits, quotas, balances, and stock change atomically: a conditional update
+  (`UPDATE ... SET credits = credits - 1 WHERE id = ... AND credits >= 1` and
+  check the row count), a row lock, or a database transaction that reads the
+  value again. Read, check in code, then write lets parallel requests spend the
+  same credit twice. A Firestore `increment()` is atomic but does not stop the
+  value from going below zero.
+- Responses hold only the fields the caller needs. A whole row, document, or
+  ORM object returned to a client (`SELECT *`, `findMany` with no `select`, a
+  model passed to `res.json`) is a finding when it carries a field such as a
+  password hash, reset token, internal note, or another person's data.
+- List, search, and export queries have a maximum page size set on the server.
+  A limit that the client can raise or leave out does not count.
 
 ## Output
 

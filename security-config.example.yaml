@@ -103,13 +103,15 @@ modules:
 
   # Database: Firestore, Realtime Database, and Storage rules, SQL
   # permissions, migrations, encryption, backups. Runs first in a full review.
-  # setup.sh turns this on when it finds rules, schema, or .sql files.
-  database: false
+  # setup.sh turns this on when it finds rules, schema, or .sql files. If you
+  # copy this file by hand, set it to false only when the app stores no data.
+  database: true
 
   # Firebase and Google Cloud: Hosting headers, Cloud Run access, IAM,
   # containers, Secret Manager. setup.sh turns this on when it finds
-  # firebase.json, .firebaserc, or a cloudbuild file.
-  firebase_gcp: false
+  # firebase.json, .firebaserc, or a cloudbuild file. If you copy this file by
+  # hand, set it to false only when the app does not use Google Cloud.
+  firebase_gcp: true
 
 # ---------------------------------------------------------------------------
 # privacy_invariants: data that must never leave the app in logs or
