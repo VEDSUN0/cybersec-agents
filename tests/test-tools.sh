@@ -472,6 +472,18 @@ run_test "rtdb: a public root is critical, with line numbers" rtdb \
 # shellcheck disable=SC2016  # $id is a Firebase wildcard
 run_test "rtdb: nested rules are read" rtdb "any-user-write:MEDIUM:1" \
   '{"rules": {".read": false, "a": {"$id": {".write": "auth != null"}}}}'
+while IFS='|' read -r label first; do
+  run_test "rtdb: the line is right after $label" rtdb "public-write:CRITICAL:2" "$first"$'\n"z": {".write": true}}}'
+done <<'CASES'
+a repeated key|{"rules": {"a": {".read": false, ".read": false},
+a key outside rules|{"x": {".read": true}, "rules": {
+a key inside a list|{"rules": {"a": [{".read": false}],
+a string that looks like a key|{"rules": {"a": {".validate": "x == \".read\": 1"},
+CASES
+run_test "rtdb: a key that looks tagged does not stop the scan" rtdb "public-write:CRITICAL:1" \
+  '{"rules": {"a": {".read@x": true, ".write": true}}}'
+run_test "rtdb: a repeated key does not hide an open rule" rtdb "public-write:CRITICAL:1" \
+  '{"rules": {"a": {".write": true, ".write": false}}}'
 run_test "rtdb: a rules file named in firebase.json is read" rtdb_named_in_config
 run_test "hosting: missing headers are low" hosting "hosting-headers:LOW:1" '{"hosting": {"public": "dist"}}'
 run_test "hosting: publishing the project root is high" hosting \

@@ -30,7 +30,8 @@ NEGATED = {"never": "open", "open": "never"}
 SITE_WIDE = frozenset(("**", "/**", "**/*", "/**/*", ".*", "/.*", "^.*$", "^/.*$"))
 # Comments, or strings (kept, so that // inside a string is not a comment).
 COMMENT_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/", re.S)
-RTDB_KEY_RE = re.compile(r"\"\.(?:read|write)\"\s*:")
+RTDB_KEY_RE = re.compile(r"\"(\.(?:read|write))\"\s*:")
+RTDB_TAGGED_RE = re.compile(r"(\.(?:read|write))(?:@(\d{1,9}))?")
 
 
 class CheckError(Exception):
@@ -157,20 +158,21 @@ def parse_json(text, path):
 
 
 def check_rtdb(text, path):
-    data = parse_json(text, path)
+    clean = strip_comments(text)
+    # Tag each key with its offset: json does not keep it, and drops a repeated key.
+    data = parse_json(RTDB_KEY_RE.sub(lambda m: '"%s@%d":' % (m.group(1), m.start()), clean), path)
     if not isinstance(data, dict) or not isinstance(data.get("rules"), dict):
         raise CheckError("%s: no rules object" % path)
-    clean = strip_comments(text)
-    # json keeps key order, so the nth .read/.write met below is the nth in the text.
-    lines = iter([clean.count("\n", 0, m.start()) + 1 for m in RTDB_KEY_RE.finditer(clean)])
     out = []
 
     def visit(node, where):
         for key, value in node.items():
-            if key in (".read", ".write"):
-                line = next(lines, 0)
+            tagged = RTDB_TAGGED_RE.fullmatch(key)
+            if tagged:
+                name, offset = tagged.groups()
+                line = clean.count("\n", 0, int(offset)) + 1 if offset else 0
                 cond = value if isinstance(value, str) else json.dumps(value)
-                item = judge(openness(cond), key == ".write", where == "/", path, line, where)
+                item = judge(openness(cond), name == ".write", where == "/", path, line, where)
                 if item:
                     out.append(item)
             elif isinstance(value, dict):
