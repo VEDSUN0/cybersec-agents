@@ -1,0 +1,42 @@
+# Tests for this repo's own scripts, hook, and agents. deploy.sh does not copy
+# this file into projects.
+name: repo-tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [agents, hooks, tools]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint shell scripts
+        run: |
+          set -euo pipefail
+          git ls-files -z '*.sh' | xargs -0 shellcheck -x
+
+      - name: Run tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          bash "tests/test-$SUITE.sh"
